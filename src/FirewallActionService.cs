@@ -72,6 +72,7 @@ namespace MinimalFirewall
 
         public void CleanupTemporaryRulesOnStartup()
         {
+            FirewallRuntime.EnsurePolicyWriter();
             // An allow-all rule belongs only to the process session that created it
             try
             {
@@ -231,6 +232,13 @@ namespace MinimalFirewall
 
         public void CreateTemporaryAllowAllOutbound(TimeSpan duration)
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(new() { Operation = ServiceOperation.TemporaryAllowAll, Number = checked((int)duration.TotalMinutes) });
+                return;
+            }
+            if (!FirewallRuntime.CanQueueMutation()) return;
+            FirewallRuntime.EnsurePolicyWriter();
             if (duration <= TimeSpan.Zero)
             {
                 throw new ArgumentOutOfRangeException(
@@ -458,6 +466,13 @@ namespace MinimalFirewall
 
         public void ApplyApplicationRuleChange(List<string> appPaths, string action, string? wildcardSourcePath = null, string? autoAllowedPublisher = null)
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(ServiceRequest.FromTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule,
+                    new ApplyApplicationRulePayload { AppPaths = appPaths, Action = action, WildcardSourcePath = wildcardSourcePath, AutoAllowedPublisher = autoAllowedPublisher })));
+                return;
+            }
+            FirewallRuntime.EnsurePolicyWriter();
             if (appPaths == null) return;
 
             var normalizedAppPaths = appPaths.Select(PathResolver.NormalizePath).Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
@@ -701,6 +716,7 @@ namespace MinimalFirewall
         // Consolidated helper for System Rules (Crypto/DHCP)
         private void ManageSystemRule(string ruleName, string description, string applicationName, string serviceName, int protocol, string remotePorts, string localPorts, bool enable)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             INetFwRule2? rule = null;
             try
             {
@@ -803,6 +819,7 @@ namespace MinimalFirewall
         // Thread-safe wrapper for MessageBox
         private static void SafeShowMessageBox(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
         {
+            if (FirewallRuntime.IsService) throw new InvalidOperationException(caption + ": " + text);
             if (Application.OpenForms.Count > 0)
             {
                 var form = Application.OpenForms[0];
@@ -817,6 +834,18 @@ namespace MinimalFirewall
 
         public bool ToggleLockdown()
         {
+            if (FirewallRuntime.UsesService)
+            {
+                try
+                {
+                    var response = FirewallRuntime.Client!.Execute(new() { Operation = ServiceOperation.ToggleLockdown });
+                    FirewallRuntime.Client.NotifyState(response.State);
+                    return true;
+                }
+                catch (Exception ex) { activityLogger.LogException("ToggleLockdown", ex); return false; }
+            }
+            if (!FirewallRuntime.CanQueueMutation()) return false;
+            FirewallRuntime.EnsurePolicyWriter();
             bool wasLocked =
                 FirewallRuleService.GetDefaultOutboundAction() ==
                 NET_FW_ACTION_.NET_FW_ACTION_BLOCK;
@@ -1133,6 +1162,7 @@ namespace MinimalFirewall
 
         public void ProcessPendingConnection(PendingConnectionViewModel pending, string decision, TimeSpan duration = default, bool trustPublisher = false)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (pending == null) return;
             activityLogger.LogDebug($"Processing Pending Connection for '{pending.AppPath}'. Decision: {decision}, Duration: {duration}, Trust Publisher: {trustPublisher}");
             var shortSnoozeDuration = TimeSpan.FromSeconds(10);
@@ -1147,7 +1177,7 @@ namespace MinimalFirewall
                 activityLogger.LogDebug($"[Warning] Attempted to trust publisher for '{pending.AppPath}', but no publisher information could be extracted.");
             }
 
-            eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            eventListenerService.ClearPendingNotification(pending);
             switch (decision)
             {
                 case "Allow":
@@ -1174,7 +1204,7 @@ namespace MinimalFirewall
 
                 case "Ignore":
                     var ignoreDuration = duration > TimeSpan.Zero ? duration : longSnoozeDuration;
-                    eventListenerService.SnoozeNotificationsForApp(pending.AppPath, ignoreDuration);
+                    eventListenerService.SnoozeNotificationsForApp(pending.AppPath, ignoreDuration, pending.SourceSessionId, pending.SourceUserSid);
                     activityLogger.LogDebug($"Ignored Connection for {ignoreDuration}: {pending.Direction} for {pending.AppPath}");
                     break;
             }
@@ -1182,6 +1212,7 @@ namespace MinimalFirewall
 
         public void ReenablefirewallRules()
         {
+            FirewallRuntime.EnsurePolicyWriter();
             var allRules = FirewallRuleService.GetAllRules();
             try
             {
@@ -1387,6 +1418,7 @@ namespace MinimalFirewall
 
         public void SetGroupEnabledState(string groupName, bool isEnabled)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             INetFwRules? comRules = null;
             var rulesInGroup = new List<INetFwRule2>();
             INetFwPolicy2? firewallPolicy = null;
@@ -1846,6 +1878,12 @@ namespace MinimalFirewall
 
         public void DeleteallFirewallRules()
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(ServiceRequest.FromTask(new FirewallTask(FirewallTaskType.DeleteallFirewallRules, new object())));
+                return;
+            }
+            FirewallRuntime.EnsurePolicyWriter();
             try
             {
                 FirewallRuleService.DeleteallFirewallRules();
@@ -1880,6 +1918,7 @@ namespace MinimalFirewall
 
         public void ApplyWildcardMatch(string appPath, string serviceName, WildcardRule rule)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (!ParseActionString(rule.Action, out Actions parsedAction, out Directions parsedDirection))
             {
                 activityLogger.LogDebug($"[ApplyWildcardMatch] Invalid action string in wildcard rule for {rule.FolderPath}: {rule.Action}");
@@ -1910,7 +1949,7 @@ namespace MinimalFirewall
                 var vm = new AdvancedRuleViewModel
                 {
                     Name = safeName,
-                    ApplicationName = string.IsNullOrEmpty(serviceNameToUse) ? appPath : "",
+                    ApplicationName = appPath,
                     ServiceName = !string.IsNullOrEmpty(serviceNameToUse) ? serviceNameToUse : "",
                     Direction = dir,
                     Status = act == Actions.Allow ? "Allow" : "Block",
@@ -1936,6 +1975,7 @@ namespace MinimalFirewall
                 catch (Exception ex)
                 {
                     activityLogger.LogException($"ApplyWildcardMatch-CreateRule-{baseName}", ex);
+                    if (FirewallRuntime.IsService) throw;
                 }
             }
 
@@ -2094,26 +2134,28 @@ namespace MinimalFirewall
             return JsonSerializer.Serialize(container, ExportContainerJsonContext.Default.ExportContainer);
         }
 
-        public async Task ImportRulesAsync(string jsonContent, bool replace)
+        public async Task ImportRulesAsync(string jsonContent, bool replace, CancellationToken token = default)
         {
-            if (BackgroundTaskService == null)
+            if (FirewallRuntime.UsesService)
             {
-                activityLogger.LogDebug("[Import] BackgroundTaskService is not available.");
+                await FirewallRuntime.Client!.ExecuteAsync(ServiceRequest.FromTask(new FirewallTask(FirewallTaskType.ImportRules,
+                    new ImportRulesPayload { JsonContent = jsonContent, Replace = replace })));
                 return;
             }
+            FirewallRuntime.EnsurePolicyWriter();
+            var queue = BackgroundTaskService ?? throw new InvalidOperationException("The firewall task queue is unavailable.");
 
             try
             {
                 var container = JsonSerializer.Deserialize(jsonContent, ExportContainerJsonContext.Default.ExportContainer);
                 if (container == null)
                 {
-                    activityLogger.LogDebug("[Import] Failed to deserialize JSON content.");
-                    return;
+                    throw new InvalidDataException("The rule export is empty.");
                 }
 
                 if (replace)
                 {
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.DeleteallFirewallRules, new object()));
+                    await queue.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.DeleteallFirewallRules, new object()), token);
                 }
 
                 foreach (var ruleVm in container.AdvancedRules ?? [])
@@ -2121,23 +2163,21 @@ namespace MinimalFirewall
                     if (ruleVm == null) continue;
                     ruleVm.ApplicationName = PathResolver.ConvertFromEnvironmentPath(ruleVm.ApplicationName);
                     var payload = new CreateAdvancedRulePayload { ViewModel = ruleVm, InterfaceTypes = ruleVm.InterfaceTypes, IcmpTypesAndCodes = ruleVm.IcmpTypesAndCodes };
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.CreateAdvancedRule, payload));
+                    await queue.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.CreateAdvancedRule, payload), token);
                 }
 
                 foreach (var wildcardRule in container.WildcardRules ?? [])
                 {
                     wildcardRule.FolderPath = PathResolver.ConvertFromEnvironmentPath(wildcardRule.FolderPath);
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcardRule));
+                    await queue.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcardRule), token);
                 }
-
-                // Wait for the queue to drain
-                await BackgroundTaskService.WhenIdleAsync();
 
                 activityLogger.LogChange("Rules Imported", $"Imported {container.AdvancedRules?.Count ?? 0} advanced rules and {container.WildcardRules?.Count ?? 0} wildcard rules. Replace: {replace}");
             }
             catch (JsonException ex)
             {
                 activityLogger.LogException("ImportRules", ex);
+                throw;
             }
         }
     }

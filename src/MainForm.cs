@@ -60,6 +60,10 @@ namespace MinimalFirewall
         private bool _isSentryServiceStarted = false;
         private readonly bool _startMinimized;
         private bool _lockdownExitConfirmed;
+        private long _serviceRevision = -1;
+        private Guid _serviceInstance;
+        private long _serviceRulesRevision = -1;
+        private bool _changingService;
         private StatusForm? _auditStatusForm = null;
         private CancellationTokenSource? _scanCts = null;
         private System.Windows.Forms.Timer? _trayBlinkTimer;
@@ -119,6 +123,20 @@ namespace MinimalFirewall
             rulesControl1.DataRefreshRequested += async () => await ForceDataRefreshAsync(false, false);
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += SystemEvents_UserPreferenceChanged;
             SetupTrayIcon();
+            FirewallRuntime.UnlockRequested = () =>
+            {
+                if (InvokeRequired) return (bool)Invoke(RequestUnlock);
+                return RequestUnlock();
+            };
+            settingsControl1.ServiceChangeRequested += ChangeServiceAsync;
+            _backgroundTaskService.OperationFailed += message => SafeInvoke(() =>
+                notifyIcon.ShowBalloonTip(5000, "Operation failed", message, ToolTipIcon.Error));
+            _appSettings.PolicyChangeRequested = ChangeMachinePolicy;
+            if (FirewallRuntime.Client is { } client)
+            {
+                client.StateChanged += state => SafeInvoke(() => ApplyServiceState(state));
+                client.ConnectionChanged += status => SafeInvoke(() => Text = "Minimal Firewall — " + status);
+            }
 
             lockdownButton.BringToFront();
             rescanButton.BringToFront();
@@ -171,6 +189,122 @@ namespace MinimalFirewall
             liveConnectionsControl1.Initialize(_mainViewModel.TrafficMonitorViewModel, _appSettings, _iconService, _backgroundTaskService, _actionsService);
 
             settingsControl1.Initialize(_appSettings, _startupService, _whitelistService, _actionsService, _activityLogger, _mainViewModel, appImageList, "Version " + Assembly.GetExecutingAssembly().GetName()?.Version?.ToString(3));
+        }
+
+        private bool RequestUnlock()
+        {
+            if (_changingService) return false;
+            if (Messenger.MessageBox("Unlock Minimal Firewall with administrator privileges?", "Unlock", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return false;
+            try
+            {
+                Program.Relaunch(elevated: true);
+                _lockdownExitConfirmed = true;
+                Application.Exit();
+                return true;
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { return false; }
+        }
+
+        private bool ChangeMachinePolicy(string name, object? value)
+        {
+            if (_changingService) return false;
+            if (FirewallRuntime.IsPolicyOwner) return true;
+            if (!FirewallRuntime.UsesService) { RequestUnlock(); return false; }
+            try
+            {
+                var result = FirewallRuntime.Client!.Execute(new ServiceRequest
+                {
+                    Operation = ServiceOperation.SetPolicy, Text = name,
+                    Payload = System.Text.Json.JsonSerializer.SerializeToElement(value)
+                });
+                FirewallRuntime.Client.NotifyState(result.State);
+                return true;
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { }
+            catch (Exception ex) { Messenger.MessageBox(ex.Message, "Policy change failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            BeginInvoke(new Action(settingsControl1.LoadSettingsToUI));
+            return false;
+        }
+
+        private void ApplyServiceState(ServiceState state)
+        {
+            if (_changingService || !FirewallRuntime.Client!.IsCurrentInstance(state)) return;
+            if (state.InstanceId != _serviceInstance)
+            {
+                _serviceInstance = state.InstanceId;
+                _serviceRevision = -1;
+                _serviceRulesRevision = -1;
+            }
+            if (state.Revision < _serviceRevision) return;
+            _serviceRevision = state.Revision;
+            _appSettings.ApplyMachinePolicy(state.Policy);
+            _mainViewModel.ApplyServiceState(state);
+            settingsControl1.LoadSettingsToUI();
+            UpdateTrayStatus();
+            Text = state.DroppedNotifications == 0 ? "Minimal Firewall — service connected" :
+                $"Minimal Firewall — service connected ({state.DroppedNotifications} notifications evicted)";
+            if (state.RulesRevision != _serviceRulesRevision)
+            {
+                _serviceRulesRevision = state.RulesRevision;
+                _dataService.InvalidateRuleCache();
+                if (Visible && mainTabControl.SelectedTab?.Name is "rulesTabPage" or "applicationsTabPage")
+                    _ = ForceDataRefreshAsync(false, false);
+                else if (Visible && mainTabControl.SelectedTab?.Name == "systemChangesTabPage")
+                    _ = ScanForSystemChangesAsync(false);
+            }
+        }
+
+        private async Task ChangeServiceAsync(bool install)
+        {
+            if (_changingService) return;
+            _changingService = true;
+            Enabled = false;
+            notifyIcon.ContextMenuStrip!.Enabled = false;
+            bool stoppedPortable = false;
+            bool success = false;
+            try
+            {
+                if (FirewallRuntime.IsPolicyOwner)
+                {
+                    _appSettings.Save();
+                    stoppedPortable = true;
+                    await _mainViewModel.StopAutomationAsync();
+                    _mainViewModel.Dispose();
+                    _firewallSentryService.Stop();
+                    _eventListenerService.Stop();
+                    await _backgroundTaskService.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                    _backgroundTaskService.Dispose();
+                    _actionsService.Dispose();
+                    Program.ReleasePolicyOwnership();
+                }
+                using var installer = new ServiceClient();
+                if (install) ConfigPathManager.MigrateUserPreferences(ConfigPathManager.GetLegacyConfigDirectory());
+                await installer.ExecuteAsync(new()
+                {
+                    Operation = install ? ServiceOperation.Install : ServiceOperation.Uninstall,
+                    Text = ConfigPathManager.GetLegacyConfigDirectory()
+                });
+                success = true;
+            }
+            catch (Exception ex) when (stoppedPortable)
+            {
+                // This window restarts below, so Settings cannot report the failure afterwards.
+                Messenger.MessageBox($"Could not change the background service.\n\n{ex.Message}\n\nMinimal Firewall will restart.",
+                    "Service error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                if (success || stoppedPortable)
+                {
+                    Program.Relaunch(elevated: false);
+                    _lockdownExitConfirmed = true;
+                    Application.Exit();
+                }
+                _changingService = false;
+                Enabled = true;
+                notifyIcon.ContextMenuStrip!.Enabled = true;
+            }
         }
 
         private void OnQueueCountChanged(int count)
@@ -245,6 +379,8 @@ namespace MinimalFirewall
                 _ = PrepareForTrayAsync();
             }
 
+            if (FirewallRuntime.IsPolicyOwner)
+            {
             _actionsService.CleanupTemporaryRulesOnStartup();
             if (_appSettings.StartOnSystemStartup)
             {
@@ -290,6 +426,12 @@ namespace MinimalFirewall
             _actionsService.LockdownGuard.Start(MainViewModel.IsLockedDown);
 
             await Task.Run(_actionsService.ReenablefirewallRules);
+            }
+            else
+            {
+                Text = FirewallRuntime.UsesService ? "Minimal Firewall — connecting to service" : "Minimal Firewall — read-only (Unlock or install service)";
+                FirewallRuntime.Client?.Start();
+            }
 
             string versionInfo = "Version " + Assembly.GetExecutingAssembly().GetName()?.Version?.ToString(3);
             _activityLogger.LogDebug("Application Started: " + versionInfo);
@@ -807,7 +949,7 @@ namespace MinimalFirewall
                     return;
                 }
 
-                _mainViewModel.PendingConnections.Remove(pending);
+                if (!FirewallRuntime.UsesService) _mainViewModel.PendingConnections.Remove(pending);
                 if (result == NotifierForm.NotifierResult.CreateWildcard)
                 {
                     BeginInvoke(new Action(() =>
@@ -816,6 +958,13 @@ namespace MinimalFirewall
                         if (wildcardDialog.ShowDialog(this) == DialogResult.OK)
                         {
                             var newRule = wildcardDialog.NewRule;
+                            if (FirewallRuntime.UsesService)
+                            {
+                                try { _mainViewModel.CreateWildcardRule(pending, newRule); }
+                                catch (Exception ex) { Messenger.MessageBox(ex.Message, "Wildcard decision failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                            }
+                            else
+                            {
                             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, newRule));
 
                             string decision = newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow";
@@ -827,6 +976,7 @@ namespace MinimalFirewall
                                 TrustPublisher = false
                             };
                             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, allowPayload));
+                            }
                         }
 
                         lock (_popupLock)
@@ -904,8 +1054,14 @@ namespace MinimalFirewall
 
                 if (notifierToClose != null)
                 {
+                    if (processedConnection.ServiceEventId != Guid.Empty)
+                    {
+                        notifierToClose.FormClosed -= Notifier_FormClosed;
+                        _isPopupVisible = false;
+                    }
                     notifierToClose.Result = NotifierForm.NotifierResult.Ignore;
                     notifierToClose.Close();
+                    if (processedConnection.ServiceEventId != Guid.Empty) BeginInvoke(new Action(ProcessNextPopup));
                 }
             });
         }
@@ -927,6 +1083,8 @@ namespace MinimalFirewall
             var contextMenu = new ContextMenuStrip();
             contextMenu.Items.Add(lockdownTrayMenuItem);
             contextMenu.Items.Add(allowAllOutboundTrayMenuItem);
+            if (!FirewallRuntime.IsElevated)
+                contextMenu.Items.Add(new ToolStripMenuItem("Unlock…", null, (_, _) => RequestUnlock()));
             contextMenu.Items.Add(new ToolStripSeparator());
             contextMenu.Items.Add(
                 new ToolStripMenuItem("Show", null, ShowWindow));
@@ -1094,6 +1252,7 @@ namespace MinimalFirewall
 
         private void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
         {
+            if (_changingService && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; return; }
             bool isNormal = WindowState == FormWindowState.Normal;
             _appSettings.WindowLocation = isNormal ? Location : RestoreBounds.Location;
             _appSettings.WindowSize = isNormal ? Size : RestoreBounds.Size;
@@ -1142,6 +1301,7 @@ namespace MinimalFirewall
         // Without the app no prompt appears, so unknown apps lose network access silently.
         private bool ConfirmExitWithLockdown(CloseReason reason)
         {
+            if (FirewallRuntime.UsesService || !FirewallRuntime.IsPolicyOwner) return true;
             if (_lockdownExitConfirmed ||
                 (reason != CloseReason.UserClosing && reason != CloseReason.ApplicationExitCall) ||
                 !MainViewModel.IsLockedDown)
@@ -1191,7 +1351,7 @@ namespace MinimalFirewall
             _autoRefreshTimer = null;
 
             _mainViewModel.ClearRulesData();
-            _mainViewModel.PendingConnections.Clear();
+            if (!FirewallRuntime.UsesService) _mainViewModel.PendingConnections.Clear();
             _mainViewModel.SystemChanges.Clear();
             auditControl1.ApplySearchFilter();
             groupsControl1.ClearGroups();
@@ -1361,31 +1521,36 @@ namespace MinimalFirewall
                 token = ResetScanToken();
             }
 
+            StatusForm? statusForm = null;
             try
             {
                 if (showStatusWindow && Visible)
                 {
-                    _auditStatusForm = new StatusForm("Scanning for system changes...", _appSettings);
-                    var progressIndicator = new Progress<int>(p => _auditStatusForm?.UpdateProgress(p));
-                    _auditStatusForm.Show(this);
-                    progress = progressIndicator;
+                    _auditStatusForm?.Close();
+                    var scanStatus = new StatusForm("Scanning for system changes...", _appSettings);
+                    statusForm = _auditStatusForm = scanStatus;
+                    progress = new Progress<int>(p =>
+                    {
+                        if (!scanStatus.IsDisposed) scanStatus.UpdateProgress(p);
+                    });
+                    scanStatus.Show(this);
                 }
                 await _mainViewModel.ScanForSystemChangesAsync(token, progress);
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested || Disposing || IsDisposed)
+            {
+                // A newer scan or shutdown superseded this request. Keep the last successful result.
+            }
+            catch (Exception ex)
+            {
+                _activityLogger.LogException("Audit refresh", ex);
+                if (!Disposing && !IsDisposed && !token.IsCancellationRequested)
+                    auditControl1.ShowRefreshError(ex.Message);
+            }
             finally
             {
-                if (token.IsCancellationRequested)
-                {
-                    _mainViewModel.SystemChanges.Clear();
-                    auditControl1.ApplySearchFilter();
-                    GC.Collect();
-                }
-                if (_auditStatusForm?.IsDisposed == false)
-                {
-                    _auditStatusForm?.Close();
-                }
-
-                _auditStatusForm = null;
+                if (statusForm?.IsDisposed == false) statusForm.Close();
+                if (ReferenceEquals(_auditStatusForm, statusForm)) _auditStatusForm = null;
             }
         }
 

@@ -28,6 +28,12 @@ namespace MinimalFirewall
         private UserActivityLogger _activityLogger = null!;
         private MainViewModel _mainViewModel = null!;
         private ImageList _appImageList = null!;
+        private bool _loadingSettings;
+        private bool _serviceChanging;
+        private readonly ThemedLabel _serviceStatusLabel = new() { Name = "serviceStatusLabel", AutoSize = true, UseMnemonic = false };
+        private readonly ThemedLabel _serviceHelpLabel = new() { Name = "serviceHelpLabel", AutoSize = true, UseMnemonic = false };
+        private readonly ThemedButton _installServiceButton = new() { Name = "installServiceButton", Text = "Install service" };
+        private readonly ThemedButton _uninstallServiceButton = new() { Name = "uninstallServiceButton", Text = "Uninstall service" };
 
 
         public event Action? ThemeChanged;
@@ -35,6 +41,7 @@ namespace MinimalFirewall
         public event Func<Task>? DataRefreshRequested;
         public event Action? AutoRefreshTimerChanged;
         public event Action? TrafficMonitorSettingChanged;
+        public event Func<bool, Task>? ServiceChangeRequested;
 
         public SettingsControl()
         {
@@ -45,9 +52,7 @@ namespace MinimalFirewall
         #region Card layout
         // The designer places every control at a fixed position in a 680 px column. Re-parent them into
         // titled cards that flow two per row on wide windows and one per row on narrow ones.
-        private readonly List<Control> _cards = [];
         private FlowLayoutPanel? _cardFlow;
-        private int _cardWidth;
 
         private void BuildCardLayout()
         {
@@ -60,6 +65,7 @@ namespace MinimalFirewall
                 KeepTransparent(row);
                 foreach (var control in controls)
                 {
+                    control.TabIndex = row.Controls.Count;
                     control.Anchor = AnchorStyles.Left;
                     if (control is Button button)
                     {
@@ -109,7 +115,6 @@ namespace MinimalFirewall
                 // An auto-sized panel ignores Padding for a child at (0,0); place the body inside it explicitly.
                 body.Location = new Point(card.Padding.Left, card.Padding.Top);
                 card.Controls.Add(body);
-                _cards.Add(card);
                 return card;
             }
 
@@ -120,16 +125,17 @@ namespace MinimalFirewall
             coffeePictureBox.Size = new Size(S(32), S(32));
             coffeePictureBox.SizeMode = PictureBoxSizeMode.Zoom;
 
-            var general = Card("General",
+            var preferences = Card("Preferences",
                 Row(closeToTraySwitch),
-                Row(startOnStartupSwitch),
                 Row(darkModeSwitch, autoThemeSwitch),
-                Row(popupsSwitch),
                 Row(showAppIconsSwitch),
+                Row(autoRefreshLabel1, autoRefreshTextBox, autoRefreshLabel2));
+
+            var monitoring = Card("Notifications & monitoring",
+                Row(popupsSwitch),
+                Row(auditAlertsSwitch),
                 Row(trafficMonitorSwitch),
-                Row(loggingSwitch),
-                Row(autoRefreshLabel1, autoRefreshTextBox, autoRefreshLabel2),
-                Row(label1, dnsRefreshNumericUpDown, themedLabel1));
+                Row(loggingSwitch));
 
             var protection = Card("Protection",
                 Row(autoAllowWhitelistedPublishersCheck),
@@ -137,13 +143,25 @@ namespace MinimalFirewall
                 Row(autoAllowSystemSignedAppsCheck),
                 Row(viewTrustedCertsButton),
                 Row(excludedFoldersButton),
-                Row(auditAlertsSwitch));
+                Row(label1, dnsRefreshNumericUpDown, themedLabel1));
+
+            _installServiceButton.Click += async (_, _) => await ChangeServiceAsync(true);
+            _uninstallServiceButton.Click += async (_, _) => await ChangeServiceAsync(false);
+            var service = Card("Background service",
+                Row(_serviceStatusLabel),
+                Row(_serviceHelpLabel),
+                Row(startOnStartupSwitch),
+                Row(_installServiceButton, _uninstallServiceButton));
+            service.Name = "serviceCard";
 
             var data = Card("Rules & data",
-                Row(exportRulesButton, importMergeButton, importReplaceButton),
-                Row(cleanUpOrphanedRulesButton, openFirewallButton, openAppDataButton),
-                Row(exportDiagnosticButton),
-                Caption("Danger zone — cannot be undone"),
+                Row(importMergeButton, importReplaceButton),
+                Row(exportRulesButton, exportDiagnosticButton),
+                Row(openAppDataButton));
+
+            var maintenance = Card("Maintenance",
+                Row(cleanUpOrphanedRulesButton, openFirewallButton),
+                Caption("Cannot be undone"),
                 Row(deleteAllRulesButton, revertFirewallButton));
 
             var about = Card("About",
@@ -166,12 +184,11 @@ namespace MinimalFirewall
                 if (lines.Count > 0 && control.Top - lines[^1][0].Top < control.Height) lines[^1].Add(control);
                 else lines.Add([control]);
             }
-            var cards = new List<Control> { general, protection, data };
+            var cards = new List<Control> { service, preferences, monitoring, protection, data, maintenance, about };
             if (lines.Count > 0)
             {
                 cards.Add(Card("More", [.. lines.Select(line => Row([.. line.OrderBy(c => c.Left)]))]));
             }
-            cards.Add(about);
 
             _cardFlow = new FlowLayoutPanel
             {
@@ -186,6 +203,7 @@ namespace MinimalFirewall
             mainSettingsPanel.AutoScroll = false;
             mainSettingsPanel.Controls.Add(_cardFlow);
             _cardFlow.BringToFront();
+            RefreshServiceStatus();
             SizeCards();
         }
 
@@ -219,16 +237,22 @@ namespace MinimalFirewall
             int width = Math.Max(
                 (int)Math.Round(300 * dpi),
                 (available - gap * (columns - 1)) / columns);
+            int fullWidth = width * columns + gap * (columns - 1);
+            int serviceTextWidth = Math.Max(1, Math.Min(fullWidth - (int)Math.Round(42 * dpi), (int)Math.Round(670 * dpi)));
+            _serviceStatusLabel.MaximumSize = new Size(serviceTextWidth, 0);
+            _serviceHelpLabel.MaximumSize = new Size(serviceTextWidth, 0);
 
             _cardFlow.SuspendLayout();
 
-            for (int i = 0; i < _cards.Count; i++)
+            var cards = _cardFlow.Controls.Cast<Control>().ToArray();
+            for (int i = 0; i < cards.Length; i++)
             {
-                var card = _cards[i];
-                int contentWidth = Math.Max(0, width - card.Padding.Horizontal);
+                var card = cards[i];
+                int cardWidth = i == 0 ? fullWidth : width;
+                int contentWidth = Math.Max(0, cardWidth - card.Padding.Horizontal);
 
-                card.MinimumSize = new Size(width, 0);
-                card.MaximumSize = new Size(width, 0);
+                card.MinimumSize = new Size(cardWidth, 0);
+                card.MaximumSize = new Size(cardWidth, 0);
 
                 if (card.Controls.Count > 0)
                 {
@@ -240,19 +264,18 @@ namespace MinimalFirewall
                     }
                 }
 
-                _cardFlow.SetFlowBreak(card, (i + 1) % columns == 0);
+                _cardFlow.SetFlowBreak(card, i % columns == 0);
             }
 
             _cardFlow.ResumeLayout(true);
             _cardFlow.PerformLayout();
 
-            int rows = (_cards.Count + columns - 1) / columns;
-            int contentHeight = _cardFlow.Padding.Vertical;
+            int contentHeight = _cardFlow.Padding.Vertical + cards[0].Height + cards[0].Margin.Vertical;
 
-            for (int row = 0; row < rows; row++)
+            for (int index = 1; index < cards.Length; index += columns)
             {
-                contentHeight += _cards
-                    .Skip(row * columns)
+                contentHeight += cards
+                    .Skip(index)
                     .Take(columns)
                     .Max(card => card.Height + card.Margin.Vertical);
             }
@@ -263,7 +286,6 @@ namespace MinimalFirewall
         protected override void OnDpiChangedAfterParent(EventArgs e)
         {
             base.OnDpiChangedAfterParent(e);
-            _cardWidth = 0;
             SizeCards();
         }
         #endregion
@@ -316,7 +338,7 @@ namespace MinimalFirewall
                 openFirewallButton, openAppDataButton, checkForUpdatesButton,
                 cleanUpOrphanedRulesButton, exportRulesButton, importMergeButton,
                 importReplaceButton, exportDiagnosticButton, viewTrustedCertsButton,
-                excludedFoldersButton
+                excludedFoldersButton, _installServiceButton, _uninstallServiceButton
             };
 
             foreach (var btn in buttonsToStyle)
@@ -336,26 +358,95 @@ namespace MinimalFirewall
                 return;
             }
 
-            closeToTraySwitch.Checked = _appSettings.CloseToTray;
-            startOnStartupSwitch.Checked = _appSettings.StartOnSystemStartup;
-            autoThemeSwitch.Checked = _appSettings.Theme == "Auto";
-            darkModeSwitch.Checked = _appSettings.Theme == "Dark" || (_appSettings.Theme == "Auto" && Theme.IsSystemDarkMode());
-            darkModeSwitch.Enabled = !autoThemeSwitch.Checked;
-            popupsSwitch.Checked = _appSettings.IsPopupsEnabled;
-            loggingSwitch.Checked = _appSettings.IsLoggingEnabled;
-            autoRefreshTextBox.Text = _appSettings.AutoRefreshIntervalMinutes.ToString();
-            trafficMonitorSwitch.Checked = _appSettings.IsTrafficMonitorEnabled;
-            showAppIconsSwitch.Checked = _appSettings.ShowAppIcons;
-            autoAllowWhitelistedPublishersCheck.Checked = _appSettings.AutoAllowWhitelistedPublishers;
-            autoAllowSystemSignedAppsCheck.Checked = _appSettings.AutoAllowSystemSignedApps;
-            auditAlertsSwitch.Checked = _appSettings.AlertOnForeignRules;
-            managePublishersButton.Enabled = true;
-            dnsRefreshNumericUpDown.Value = _appSettings.DnsRefreshIntervalMinutes > 0 ? _appSettings.DnsRefreshIntervalMinutes : 4;
+            bool wasLoading = _loadingSettings;
+            _loadingSettings = true;
+            try
+            {
+                closeToTraySwitch.Checked = _appSettings.CloseToTray;
+                try { _appSettings.StartOnSystemStartup = _startupService.IsStartupEnabled; }
+                catch (Exception ex) { Debug.WriteLine($"[Startup] Could not read startup registration: {ex.Message}"); }
+                startOnStartupSwitch.Checked = _appSettings.StartOnSystemStartup;
+                autoThemeSwitch.Checked = _appSettings.Theme == "Auto";
+                darkModeSwitch.Checked = _appSettings.Theme == "Dark" || (_appSettings.Theme == "Auto" && Theme.IsSystemDarkMode());
+                darkModeSwitch.Enabled = !autoThemeSwitch.Checked;
+                popupsSwitch.Checked = _appSettings.IsPopupsEnabled;
+                loggingSwitch.Checked = _appSettings.IsLoggingEnabled;
+                // Service state pushes reload this view; keep an interval the user is still typing (saved on Leave).
+                if (!autoRefreshTextBox.Focused) autoRefreshTextBox.Text = _appSettings.AutoRefreshIntervalMinutes.ToString();
+                trafficMonitorSwitch.Checked = _appSettings.IsTrafficMonitorEnabled;
+                showAppIconsSwitch.Checked = _appSettings.ShowAppIcons;
+                autoAllowWhitelistedPublishersCheck.Checked = _appSettings.AutoAllowWhitelistedPublishers;
+                autoAllowSystemSignedAppsCheck.Checked = _appSettings.AutoAllowSystemSignedApps;
+                auditAlertsSwitch.Checked = _appSettings.AlertOnForeignRules;
+                managePublishersButton.Enabled = true;
+                dnsRefreshNumericUpDown.Value = Math.Clamp(_appSettings.DnsRefreshIntervalMinutes > 0 ? _appSettings.DnsRefreshIntervalMinutes : 4,
+                    dnsRefreshNumericUpDown.Minimum, dnsRefreshNumericUpDown.Maximum);
+                RefreshServiceStatus();
+            }
+            finally { _loadingSettings = wasLoading; }
+        }
+
+        private void RefreshServiceStatus()
+        {
+            bool installed = false;
+            try
+            {
+                installed = ServiceInstallation.IsInstalled;
+                bool running = installed && ServiceInstallation.IsRunning;
+                _serviceStatusLabel.Text = !installed ? "Service not installed"
+                    : running ? "Service installed and running" : "Service installed, but not running";
+                _serviceHelpLabel.Text = installed
+                    ? "Monitors blocked connections and applies wildcard rules when the app is closed."
+                    : "Install the service to get notifications and apply wildcard rules when the app is closed. For portable administration, choose Unlock in the tray.";
+            }
+            catch (Exception ex)
+            {
+                _serviceStatusLabel.Text = "Service status unavailable: " + ex.Message;
+                _serviceHelpLabel.Text = "Service changes require administrator rights. UAC is requested when needed.";
+                Debug.WriteLine($"[Service] Status query failed: {ex.Message}");
+            }
+            _installServiceButton.Text = installed ? "Start or repair service" : "Install service";
+            _installServiceButton.Enabled = !_serviceChanging;
+            _uninstallServiceButton.Enabled = installed && !_serviceChanging;
+        }
+
+        private async Task ChangeServiceAsync(bool install)
+        {
+            if (_serviceChanging) return;
+            if (!install && Messenger.MessageBox(
+                "Uninstall Minimal Firewall Service?\n\nExisting Windows Firewall rules and saved data will be kept. Background monitoring and notifications will stop.",
+                "Uninstall service", MsgIcon.Warning, MessageBoxButtons.YesNo,
+                defaultButton: MessageBoxDefaultButton.Button2, owner: FindForm()) != DialogResult.Yes) return;
+            _serviceChanging = true;
+            _installServiceButton.Enabled = false;
+            _uninstallServiceButton.Enabled = false;
+            try
+            {
+                var change = ServiceChangeRequested ?? throw new InvalidOperationException("Service actions are unavailable in this window.");
+                await change(install);
+            }
+            catch (OperationCanceledException) { }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { }
+            catch (Exception ex)
+            {
+                if (!IsDisposed && !Disposing)
+                    Messenger.MessageBox($"Could not change the background service.\n\n{ex.Message}", "Service error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                _serviceChanging = false;
+                if (!IsDisposed && !Disposing)
+                {
+                    RefreshServiceStatus();
+                    LoadSettingsToUI();
+                    SizeCards();
+                }
+            }
         }
 
         public void SaveSettingsFromUI()
         {
-            if (_appSettings == null)
+            if (_appSettings == null || _loadingSettings)
             {
                 return;
             }
@@ -456,10 +547,21 @@ namespace MinimalFirewall
 
         private void StartOnStartupSwitch_CheckedChanged(object? sender, EventArgs e)
         {
+            if (_loadingSettings) return;
             if (_appSettings != null && _startupService != null)
             {
-                _appSettings.StartOnSystemStartup = startOnStartupSwitch.Checked;
-                _startupService.SetStartup(_appSettings.StartOnSystemStartup);
+                if (!FirewallRuntime.CanQueueMutation()) { LoadSettingsToUI(); return; }
+                try
+                {
+                    _startupService.SetStartup(startOnStartupSwitch.Checked);
+                    _appSettings.StartOnSystemStartup = startOnStartupSwitch.Checked;
+                }
+                catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { LoadSettingsToUI(); }
+                catch (Exception ex)
+                {
+                    Messenger.MessageBox($"Could not change startup registration.\n\n{ex.Message}", "Startup error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    LoadSettingsToUI();
+                }
             }
         }
 
@@ -893,6 +995,7 @@ namespace MinimalFirewall
 
         private void DnsRefreshNumericUpDown_ValueChanged(object sender, EventArgs e)
         {
+            if (_loadingSettings) return;
             SaveSettingsFromUI();
             _appSettings.QueueSave();
         }

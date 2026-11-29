@@ -51,7 +51,7 @@ namespace MinimalFirewall
             catch (Exception ex) when (ex is ManagementException or System.Runtime.InteropServices.COMException)
             {
                 Debug.WriteLine("WMI Query failed: " + ex.Message);
-                if (!_wmiQueryFailedMessageShown)
+                if (!FirewallRuntime.IsService && !_wmiQueryFailedMessageShown)
                 {
                     Messenger.MessageBox("Could not query Windows Services (WMI).", "Feature Unavailable", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     _wmiQueryFailedMessageShown = true;

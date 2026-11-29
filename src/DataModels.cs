@@ -173,6 +173,11 @@ public class RuleFilterViewModel : INotifyPropertyChanged
 
 public class PendingConnectionViewModel
 {
+    public Guid ServiceEventId { get; set; }
+    public int TargetSessionId { get; set; }
+    public int SourceSessionId { get; set; }
+    public string SourceUserSid { get; set; } = "";
+    public string TargetUserSid { get; set; } = "";
     public DateTime ObservedAt { get; set; } = DateTime.Now;
     public string ProcessId { get; set; } = string.Empty;
     public string CommandLine { get; set; } = string.Empty;
@@ -281,6 +286,7 @@ public enum FirewallTaskType
 
 public class FirewallTask
 {
+    internal TaskCompletionSource? Completion { get; set; }
     public FirewallTaskType TaskType { get; set; }
     public object Payload { get; set; }
     public string Description { get; set; }
@@ -372,6 +378,7 @@ public record ForeignRuleChangePayload { public FirewallRuleChange Change { get;
 public record AllForeignRuleChangesPayload { public List<FirewallRuleChange> Changes { get; init; } = []; }
 public record CreateAdvancedRulePayload
 {
+    public Guid ServiceEventId { get; init; }
     public AdvancedRuleViewModel ViewModel { get; init; } = new();
     public string InterfaceTypes { get; init; } = "";
     public string IcmpTypesAndCodes { get; init; } = "";
