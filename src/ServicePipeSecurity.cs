@@ -88,7 +88,7 @@ internal static class ServicePipeSecurity
             throw new UnauthorizedAccessException("The pipe does not belong to the expected process.");
         // The expected PID comes from SCM, whose LocalSystem configuration must be checked by its caller.
         // Opening a SYSTEM process token here would deny otherwise valid standard-user clients.
-        if (requireSystem && (!ProcessIdToSessionId(serverProcessId, out uint sessionId) || sessionId != 0))
+        if (requireSystem && (!GetNamedPipeServerSessionId(pipe.SafePipeHandle, out uint sessionId) || sessionId != 0))
             throw new UnauthorizedAccessException("The service must run in session zero.");
     }
 
@@ -117,6 +117,10 @@ internal static class ServicePipeSecurity
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerSessionId(SafePipeHandle pipe, out uint sessionId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -16,6 +16,13 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Contains("--service-ping"))
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            ServiceClient.SendDirectAsync(new() { Operation = ServiceOperation.Ping }, timeout.Token).GetAwaiter().GetResult();
+            Console.WriteLine("Installed service authenticated and answered Ping.");
+            return;
+        }
         if (args.Contains("--hold")) { Thread.Sleep(TimeSpan.FromSeconds(30)); return; }
         if (args.Contains("--live-wildcard-probe")) { LiveChecks.Run(); return; }
         CheckWriterGuards();
