@@ -14,8 +14,10 @@ internal static class Program
     private const string SecondSid = "S-1-5-21-111-222-333-1002";
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        if (args.Contains("--hold")) { Thread.Sleep(TimeSpan.FromSeconds(30)); return; }
+        if (args.Contains("--live-wildcard-probe")) { LiveChecks.Run(); return; }
         CheckWriterGuards();
         CheckAuthorization();
         CheckSettings();
