@@ -19,13 +19,14 @@ internal static class UiChecks
         {
             foreach (bool dark in new[] { false, true })
             foreach (int percent in new[] { 100, 150 })
+            foreach (int width in new[] { 520, 960 })
             {
                 Theme.Colors = Theme.GetSystemColors(dark ? 0 : 1);
                 using var settings = new SettingsControl { Dock = DockStyle.Fill };
                 using var form = new Form
                 {
                     Text = $"Service settings check ({(dark ? "dark" : "light")}, {percent}%)",
-                    ClientSize = new Size(960, 720),
+                    ClientSize = new Size(width, 720),
                     StartPosition = FormStartPosition.Manual,
                     Location = Screen.PrimaryScreen?.WorkingArea.Location ?? Point.Empty,
                     ShowInTaskbar = false,
@@ -62,7 +63,13 @@ internal static class UiChecks
                     Assert(!string.IsNullOrWhiteSpace(status.Text) && !string.IsNullOrWhiteSpace(help.Text), "Service status and explanation must be populated.");
                     Assert(card.BackColor == Theme.Colors.Surface && status.ForeColor == Theme.Colors.TextActive,
                         "The service card must use the active theme.");
-                    ValidateCard(card);
+                    var sections = scroll.Controls.Cast<Control>().ToArray();
+                    Assert(sections[0] == card && card.Width >= sections[1].Width,
+                        $"The service must occupy the first row across the settings columns ({width}px: {sections[0].Name}, {card.Width} vs {sections[1].Width}).");
+                    Assert(width == 520 ? sections[1].Top < sections[2].Top : sections[1].Top == sections[2].Top,
+                        "Settings must switch between one and two columns as room allows.");
+                    Assert(sections[^1].Bottom <= scroll.DisplayRectangle.Bottom, "The last section must be reachable by scrolling.");
+                    foreach (var section in sections) ValidateCard(section);
                     foreach (var control in new Control[] { status, help, install, uninstall })
                     {
                         Assert(control.Visible, $"{control.Name} must remain visible in the service card.");
@@ -77,7 +84,7 @@ internal static class UiChecks
                     Application.DoEvents();
                     using var image = new Bitmap(form.Width, form.Height);
                     form.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));
-                    image.Save(Path.Combine(directory, $"settings-{(dark ? "dark" : "light")}-{percent}.png"), ImageFormat.Png);
+                    image.Save(Path.Combine(directory, $"settings-{(dark ? "dark" : "light")}-{percent}-{width}.png"), ImageFormat.Png);
                     form.Close();
                 }
                 finally
@@ -88,7 +95,7 @@ internal static class UiChecks
             }
         }
         finally { Theme.Colors = previousColors; }
-        Console.WriteLine("Service settings render checks passed in light/dark themes at 100% and 150% fonts.");
+        Console.WriteLine("Settings render checks passed in light/dark themes at 100% and 150% fonts, at widths 520 and 960.");
     }
 
     private static List<Font> ScaleFonts(Control root, float scale)
