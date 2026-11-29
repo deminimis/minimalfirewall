@@ -1,6 +1,5 @@
 using DarkModeForms;
 using System.Diagnostics;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -13,23 +12,26 @@ namespace MinimalFirewall
     {
         public static void ResetFirewall()
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(new ServiceRequest { Operation = ServiceOperation.ResetFirewall });
+                return;
+            }
+            FirewallRuntime.EnsurePolicyWriter();
             INetFwMgr? fwMgr = null;
             try
             {
-                var fwMgrType = Type.GetTypeFromProgID("HNetCfg.FwMgr");
-                if (fwMgrType != null)
-                {
-                    fwMgr = (INetFwMgr?)Activator.CreateInstance(fwMgrType);
-                    if (fwMgr != null)
-                    {
-                        fwMgr.RestoreDefaults();
-                        Debug.WriteLine("[AdminTask] Firewall reset to defaults using COM interface.");
-                    }
-                }
+                var fwMgrType = Type.GetTypeFromProgID("HNetCfg.FwMgr")
+                    ?? throw new InvalidOperationException("The Windows Firewall COM interface is unavailable.");
+                fwMgr = (INetFwMgr?)Activator.CreateInstance(fwMgrType)
+                    ?? throw new InvalidOperationException("Could not create the Windows Firewall COM interface.");
+                fwMgr.RestoreDefaults();
+                Debug.WriteLine("[AdminTask] Firewall reset to defaults using COM interface.");
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[AdminTask ERROR] Firewall reset failed: {ex.Message}");
+                if (FirewallRuntime.IsService) throw;
                 Messenger.MessageBox($"Could not reset Windows Firewall.\n\nError: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -43,6 +45,7 @@ namespace MinimalFirewall
 
         public static void SetAuditPolicy(bool enable)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             string[] guids =
             [
                 "{0CCE9225-69AE-11D9-BED3-505054503030}",
@@ -171,9 +174,11 @@ namespace MinimalFirewall
                     string errors = errorBuilder.ToString();
 
                     Debug.WriteLine($"[AdminTask] Exit Code: {process.ExitCode}");
-                    if (!string.IsNullOrWhiteSpace(errors))
+                    if (process.ExitCode != 0 || !string.IsNullOrWhiteSpace(errors))
                     {
-                        Messenger.MessageBox($"An error occurred during an administrative task:\n\n{errors}", "Admin Task Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        string message = $"An administrative task failed (exit code {process.ExitCode}):\n\n{errors}";
+                        if (FirewallRuntime.IsService) throw new InvalidOperationException(message);
+                        Messenger.MessageBox(message, "Admin Task Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
                 else
@@ -188,12 +193,14 @@ namespace MinimalFirewall
                     }
                     catch { /* Ignore errors if process already died */ }
 
+                    if (FirewallRuntime.IsService) throw new TimeoutException("An administrative task timed out.");
                     Messenger.MessageBox("An administrative task timed out and may not have completed successfully.", "Execution Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or ObjectDisposedException or InvalidOperationException)
             {
                 Debug.WriteLine($"[AdminTask FATAL ERROR] {ex}");
+                if (FirewallRuntime.IsService) throw;
                 Messenger.MessageBox($"A critical error occurred while trying to run an administrative task:\n\n{ex.Message}", "Execution Exception", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -202,112 +209,53 @@ namespace MinimalFirewall
     public class StartupService
     {
         private const string RegistryKeyPath = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-        private readonly string? _appName;
-        private readonly string? _appPath;
-        private readonly string _taskName;
+        private const string AppName = "MinimalFirewall";
 
-        public StartupService()
+        public bool IsStartupEnabled
         {
-            _appName = Assembly.GetExecutingAssembly().GetName().Name;
-            _appPath = Environment.ProcessPath;
-            if (_appName != null)
+            get
             {
-                _taskName = _appName + " Startup";
-            }
-            else
-            {
-                _taskName = "MinimalFirewall Startup";
+                var hive = FirewallRuntime.UsesService || FirewallRuntime.IsService
+                    ? Microsoft.Win32.Registry.LocalMachine : Microsoft.Win32.Registry.CurrentUser;
+                using var key = hive.OpenSubKey(RegistryKeyPath);
+                return (key?.GetValue(AppName) is string value && !string.IsNullOrWhiteSpace(value)) ||
+                    (!FirewallRuntime.UsesService && !FirewallRuntime.IsService && ServiceInstallation.HasLegacyStartupTask);
             }
         }
 
         public void SetStartup(bool isEnabled)
         {
-            if (string.IsNullOrEmpty(_appName) || string.IsNullOrEmpty(_appPath))
+            if (FirewallRuntime.UsesService)
             {
+                FirewallRuntime.Client!.Execute(new ServiceRequest { Operation = ServiceOperation.SetStartup, Flag = isEnabled });
                 return;
             }
-
-            try
+            FirewallRuntime.EnsurePolicyWriter();
+            if (FirewallRuntime.IsService)
             {
-                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegistryKeyPath, true);
-                if (key?.GetValue(_appName) != null)
-                {
-                    key.DeleteValue(_appName, false);
-                }
+                ServiceInstallation.SetSessionStartup(isEnabled);
+                return;
             }
-            catch (Exception ex)
+            ServiceInstallation.MigratePortableStartup(() =>
             {
-                Debug.WriteLine($"[Startup] Failed to remove old registry key: {ex.Message}");
-            }
-
-            if (isEnabled)
-            {
-                string arguments = $"/create /tn \"{_taskName}\" /tr \"\\\"{_appPath}\\\" -tray\" /sc onlogon /rl highest /f";
-                Execute("schtasks.exe", arguments, out _, out _);
-            }
-            else
-            {
-                string arguments = $"/delete /tn \"{_taskName}\" /f";
-                Execute("schtasks.exe", arguments, out _, out _);
-            }
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegistryKeyPath, true);
+                string? command = isEnabled
+                    ? $"\"{Environment.ProcessPath ?? throw new InvalidOperationException("The application executable path is unavailable.")}\" -tray"
+                    : null;
+                if (command != null) key.SetValue(AppName, command, Microsoft.Win32.RegistryValueKind.String);
+                else key.DeleteValue(AppName, false);
+                if (!Equals(key.GetValue(AppName), command))
+                    throw new IOException("Could not verify the per-user startup registration.");
+            });
         }
 
         public void VerifyAndCorrectStartupTaskPath()
         {
-            if (string.IsNullOrEmpty(_taskName) || string.IsNullOrEmpty(_appPath))
-            {
-                return;
-            }
-
-            string arguments = $"/query /tn \"{_taskName}\" /v /fo CSV /nh";
-            Execute("schtasks.exe", arguments, out string? output, out string? error);
-
-            if (!string.IsNullOrEmpty(error) || string.IsNullOrEmpty(output))
-            {
-                Debug.WriteLine($"[Startup] Could not query task '{_taskName}'. It might not exist. Error: {error}");
-                return;
-            }
-            try
-            {
-                var parts = output.Split('"');
-                string storedPath = string.Empty;
-                foreach (var part in parts)
-                {
-                    if (part.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                    {
-                        storedPath = part;
-                        break;
-                    }
-                }
-
-                if (string.IsNullOrEmpty(storedPath))
-                {
-                    Debug.WriteLine($"[Startup] Could not parse executable path from schtasks output: {output}");
-                    return;
-                }
-
-                string normalizedStoredPath = PathResolver.NormalizePath(storedPath);
-                string normalizedCurrentPath = PathResolver.NormalizePath(_appPath);
-
-                if (!normalizedStoredPath.Equals(normalizedCurrentPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    Debug.WriteLine($"[Startup] Mismatch detected. Stored: '{normalizedStoredPath}', Current: '{normalizedCurrentPath}'. Correcting task.");
-                    SetStartup(true);
-                }
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[Startup] Error during startup path verification: {ex.Message}");
-            }
-        }
-
-        private static void Execute(string fileName, string arguments, out string output, out string error)
-        {
-            ProcessHelper.RunHiddenCommand(fileName, arguments, out output, out error);
-            if (!string.IsNullOrEmpty(error))
-            {
-                Debug.WriteLine($"[Startup ERROR]: {error}");
-            }
+            if (FirewallRuntime.UsesService || !FirewallRuntime.IsPolicyOwner || FirewallRuntime.IsService) return;
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegistryKeyPath);
+            string? command = key?.GetValue(AppName) as string;
+            if (ServiceInstallation.HasLegacyStartupTask ||
+                (command != null && command != $"\"{Environment.ProcessPath}\" -tray")) SetStartup(true);
         }
     }
 

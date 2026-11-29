@@ -17,12 +17,15 @@ namespace MinimalFirewall
 
     public class AppSettings : INotifyPropertyChanged
     {
-        private static readonly string _configPath = ConfigPathManager.GetSettingsPath();
+        private static string _configPath => ConfigPathManager.GetSettingsPath();
 
         // Lock object to prevent file corruption during rapid reads/writes
         private static readonly Lock _fileLock = new();
 
         private CancellationTokenSource? _saveCts;
+        private bool _applyingMachinePolicy;
+        [JsonIgnore]
+        internal Func<string, object?, bool>? PolicyChangeRequested { get; set; }
 
         private bool _isPopupsEnabled = true; // Default changed, was false
         private bool _isLoggingEnabled;
@@ -131,13 +134,25 @@ namespace MinimalFirewall
         public int DnsRefreshIntervalMinutes
         {
             get => _dnsRefreshIntervalMinutes;
-            set
+            set => SetField(ref _dnsRefreshIntervalMinutes, value);
+        }
+
+        internal void ApplyMachinePolicy(MachinePolicy policy)
+        {
+            bool wasApplying = _applyingMachinePolicy;
+            _applyingMachinePolicy = true;
+            try
             {
-                if (_dnsRefreshIntervalMinutes != value)
-                {
-                    _dnsRefreshIntervalMinutes = value;
-                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(DnsRefreshIntervalMinutes)));
-                }
+                AutoAllowWhitelistedPublishers = policy.AutoAllowWhitelistedPublishers;
+                AutoAllowSystemSignedApps = policy.AutoAllowSystemSignedApps;
+                AlertOnForeignRules = policy.AlertOnForeignRules;
+                IsLoggingEnabled = policy.IsLoggingEnabled;
+                DnsRefreshIntervalMinutes = policy.DnsRefreshIntervalMinutes;
+                AutoAllowExclusions = [.. policy.AutoAllowExclusions];
+            }
+            finally
+            {
+                _applyingMachinePolicy = wasApplying;
             }
         }
 
@@ -154,10 +169,19 @@ namespace MinimalFirewall
                 return false;
             }
 
+            if (!_applyingMachinePolicy && propertyName != null && MachinePolicy.Contains(propertyName) &&
+                PolicyChangeRequested != null && !PolicyChangeRequested(propertyName, value))
+            {
+                return false;
+            }
+
             field = value;
             OnPropertyChanged(propertyName!);
 
-            QueueSave();
+            if (!_applyingMachinePolicy)
+            {
+                QueueSave();
+            }
             return true;
         }
 
@@ -186,6 +210,10 @@ namespace MinimalFirewall
 
         public void Save()
         {
+            if (FirewallRuntime.IsInitialized && !FirewallRuntime.IsPolicyOwner && !FirewallRuntime.UsesService)
+            {
+                return;
+            }
             lock (_fileLock)
             {
                 try

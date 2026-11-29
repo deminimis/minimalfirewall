@@ -54,7 +54,7 @@ The program is designed to be intuitive. For a concise user guide, see the [wiki
     
 - **100% Local and Private:** Minimal Firewall contains no telemetry, does not connect to the internet (unless you enable auto-trust publishers/Windows to check certificates), and stores all rules and logs locally in your `%LocalAppData%` folder.
     
-- **Portable:** Minimal Firewall is a single executable that requires no installation. All rules are native to Windows Firewall, so no custom drivers or services are left behind.
+- **Portable or service-backed:** Run an elevated portable instance, or install the optional SYSTEM service from Settings for per-session UIs and monitoring without an open UI. All rules remain native Windows Firewall rules; no custom driver is installed. See [service installation and recovery](docs/service-session-architecture.md).
     
 
 
@@ -91,11 +91,11 @@ Minimal Firewall offers a secure and integrated approach by managing the native 
 
 1. **Do I need to keep the app running?**
     
-    - You do not need to keep the app running to ensure the firewall rules are hardened. These are persistent changes until you unlock it in the app. You only need to run the app when you want to authorize a new program, change a rule, or review the historical ledger in the Audit tab. File-path wildcard rules are processed only while the app is running, including when it is minimized to the system tray. If the app is completely closed, new executables added to wildcard folders will not receive rules until Minimal Firewall is opened again. Domain-name rules do not support wildcards.
+    - Native firewall rules persist after exit. With the service installed, blocked-event handling, wildcard/regexp application, DNS refresh, temporary-rule expiration, and firewall auditing continue without an open UI. Without the service, keep an elevated portable instance running for these background functions. Domain-name rules do not support wildcards.
   
 2. **How do I completely uninstall Minimal Firewall?**
 
-    - Because the application is portable, you can simply delete the executable file. To remove the configuration files, delete the `MinimalFirewall` folder located in `%LocalAppData%` (you can open this folder quickly via the Settings tab). To clean up the rules it has created, you have two options on the Settings tab: "Delete all Minimal Firewall rules" (removes only app-created rules) or "Revert Windows Firewall" (resets the entire firewall configuration to factory defaults).
+    - If installed, uninstall the service from Settings before removing the executable. Uninstalling preserves Windows Firewall rules and policy data. UI preferences live in `%LocalAppData%\MinimalFirewall`; shared service policy lives in `%ProgramData%\MinimalFirewall`. Delete retained data separately when no longer needed. To clean up firewall rules, Settings offers "Delete all Minimal Firewall rules" (app-created rules only) and "Revert Windows Firewall" (the entire firewall configuration).
   
 3. **Does this work with other antivirus or security software?**
 

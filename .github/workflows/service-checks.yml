@@ -1,0 +1,25 @@
+name: Service and session checks
+
+on:
+  pull_request:
+    paths: ['src/**', 'tests/ServiceChecks/**', '.github/workflows/service-checks.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v3
+      - uses: microsoft/setup-msbuild@v2
+      - run: msbuild tests/ServiceChecks/ServiceChecks.csproj /restore /p:Configuration=Release /p:Platform=x64 /verbosity:minimal
+      - run: ./tests/ServiceChecks/bin/x64/Release/net10.0-windows8.0/win-x64/ServiceChecks.exe
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: service-ui
+          path: artifacts/service-ui/*.png

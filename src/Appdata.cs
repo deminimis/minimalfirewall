@@ -8,6 +8,13 @@ namespace MinimalFirewall
         private static readonly string _exeDirectory = Path.GetDirectoryName(Environment.ProcessPath)!;
 
         private static readonly string _standardAppDataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MinimalFirewall");
+        internal static readonly string ServiceDataDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "MinimalFirewall");
+        private static bool HasServiceData => File.Exists(Path.Combine(ServiceDataDirectory, "settings.json"));
+        private static readonly HashSet<string> _machineConfigFiles = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "wildcard_rules.json", "known_state.json", "foreign_rules_baseline.json",
+            "temporary_rules.json", "trusted_publishers.json", "rule_timestamps.json"
+        };
 
         // read/write settings logic
         private static readonly string _activeRootDirectory = DetermineActivePath();
@@ -36,6 +43,7 @@ namespace MinimalFirewall
         private static readonly List<string> _managedConfigFiles =
         [
             "wildcard_rules.json",
+            "known_state.json",
             "foreign_rules_baseline.json",
             "temporary_rules.json",
             "debug_log.txt",
@@ -47,11 +55,17 @@ namespace MinimalFirewall
 
         public static void EnsureStorageDirectoryExists()
         {
+            if (FirewallRuntime.IsInitialized && !FirewallRuntime.IsPolicyOwner && !FirewallRuntime.UsesService)
+            {
+                Directory.CreateDirectory(_standardAppDataDirectory);
+                return;
+            }
             try
             {
-                if (!Directory.Exists(_activeRootDirectory))
+                string directory = Path.GetDirectoryName(GetSettingsPath())!;
+                if (!Directory.Exists(directory))
                 {
-                    Directory.CreateDirectory(_activeRootDirectory);
+                    Directory.CreateDirectory(directory);
                 }
             }
             catch (Exception ex)
@@ -62,18 +76,27 @@ namespace MinimalFirewall
 
         public static string GetConfigPath(string fileName)
         {
-            return Path.Combine(_activeRootDirectory, fileName);
+            string directory = FirewallRuntime.IsService ||
+                ((FirewallRuntime.UsesService || HasServiceData) && _machineConfigFiles.Contains(fileName))
+                ? ServiceDataDirectory
+                : FirewallRuntime.UsesService || (FirewallRuntime.IsInitialized && !FirewallRuntime.IsPolicyOwner) ? _standardAppDataDirectory : _activeRootDirectory;
+            return Path.Combine(directory, fileName);
         }
 
         public static string GetSettingsPath()
         {
-            return Path.Combine(_activeRootDirectory, "settings.json");
+            string directory = FirewallRuntime.IsService || (!FirewallRuntime.UsesService && HasServiceData) ? ServiceDataDirectory :
+                FirewallRuntime.UsesService ? _standardAppDataDirectory : _activeRootDirectory;
+            return Path.Combine(directory, "settings.json");
         }
+
+        internal static string GetLegacyConfigDirectory() => _activeRootDirectory;
 
         public static string GetExeDirectory() => _exeDirectory;
         public static string GetStandardAppDataDirectory() => _standardAppDataDirectory;
 
-        public static bool IsPortableMode() => string.Equals(_activeRootDirectory, _exeDirectory, StringComparison.OrdinalIgnoreCase);
+        public static bool IsPortableMode() => !FirewallRuntime.IsService && !FirewallRuntime.UsesService &&
+            string.Equals(_activeRootDirectory, _exeDirectory, StringComparison.OrdinalIgnoreCase);
 
         public static List<string> GetManagedConfigFileNames() => _managedConfigFiles;
     }

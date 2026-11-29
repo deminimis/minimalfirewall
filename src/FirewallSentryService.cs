@@ -40,6 +40,7 @@ namespace MinimalFirewall
 
         public void Start()
         {
+            if (!FirewallRuntime.IsPolicyOwner) return;
             if (_isStarted)
             {
                 return;

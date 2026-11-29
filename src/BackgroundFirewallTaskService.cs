@@ -34,7 +34,7 @@ namespace MinimalFirewall
     public class BackgroundFirewallTaskService : IDisposable
     {
         private volatile bool _isDisposed = false;
-        private readonly BlockingCollection<FirewallTask> _taskQueue = [];
+        private readonly BlockingCollection<FirewallTask> _taskQueue = new(256);
         private readonly Task _worker;
         private readonly CancellationTokenSource _cancellationTokenSource = new();
 
@@ -62,6 +62,7 @@ namespace MinimalFirewall
         public event Action<int>? QueueCountChanged;
         public event Action<string>? StatusChanged;
         public event Action? WildcardRulesChanged;
+        public event Action<string>? OperationFailed;
 
         public BackgroundFirewallTaskService(
             FirewallActionsService actionsService,
@@ -79,20 +80,25 @@ namespace MinimalFirewall
             _worker = Task.Run(ProcessQueueAsync, _cancellationTokenSource.Token);
         }
 
-        public void EnqueueTask(FirewallTask task)
+        public bool EnqueueTask(FirewallTask task)
         {
+            if (!FirewallRuntime.CanQueueMutation())
+            {
+                RecordOperationFailure(new UnauthorizedAccessException("Unlock Minimal Firewall, then retry the operation."));
+                return false;
+            }
             // IsAddingCompleted itself throws if Dispose() raced ahead; rely on catches.
             if (_isDisposed)
             {
-                return;
+                RecordOperationFailure(new ObjectDisposedException(nameof(BackgroundFirewallTaskService)));
+                return false;
             }
 
             Interlocked.Increment(ref _outstandingWork);
             bool added = false;
             try
             {
-                _taskQueue.Add(task);
-                added = true;
+                added = _taskQueue.TryAdd(task);
             }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
@@ -101,13 +107,15 @@ namespace MinimalFirewall
             {
                 Interlocked.Decrement(ref _outstandingWork);
                 SignalIdleIfQuiescent();
-                return;
+                RecordOperationFailure(new InvalidOperationException("The firewall task queue is full or stopping. Retry the operation."));
+                return false;
             }
 
             // Count post-Add can throw if Dispose() raced; task is genuinely queued
             // either way, so don't unwind the increment.
             try { SafeInvoke(QueueCountChanged, _taskQueue.Count); }
             catch (ObjectDisposedException) { }
+            return true;
         }
 
         private async Task ProcessQueueAsync()
@@ -168,7 +176,13 @@ namespace MinimalFirewall
 
             try
             {
-                if (_handlers.TryGetValue(task.TaskType, out var handler))
+                if (FirewallRuntime.UsesService)
+                {
+                    var response = await FirewallRuntime.Client!.ExecuteAsync(ServiceRequest.FromTask(task));
+                    FirewallRuntime.Client.NotifyState(response.State);
+                    result = new TaskResult(true, true);
+                }
+                else if (_handlers.TryGetValue(task.TaskType, out var handler))
                 {
                     result = await handler.HandleAsync(task.Payload);
                 }
@@ -290,6 +304,7 @@ namespace MinimalFirewall
             {
                 _lastOperationFailure = exception;
             }
+            SafeInvoke(OperationFailed, exception.Message);
         }
 
         // Helper to prevent subscriber errors (UI crashes) from killing the service

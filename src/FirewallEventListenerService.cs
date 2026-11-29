@@ -8,8 +8,10 @@ using System.Collections.Generic;
 using System.Net;
 using System.Text;
 using System.Threading.Tasks;
+using System.Threading.Channels;
 using System.Windows.Forms;
 using System;
+using System.Security.Principal;
 
 namespace MinimalFirewall
 {
@@ -37,7 +39,18 @@ namespace MinimalFirewall
         private readonly Action<string> _logAction;
 
         private readonly ConcurrentDictionary<string, DateTime> _snoozedApps = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, bool> _pendingNotifications = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, Guid> _pendingNotifications = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Channel<(string Xml, int? Direction, DateTime ObservedAt)> _eventQueue =
+            Channel.CreateBounded<(string, int?, DateTime)>(new BoundedChannelOptions(256)
+            {
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+        private readonly CancellationTokenSource _eventStop = new();
+        private Task? _eventWorker;
+        private volatile bool _disposed;
+        private int _droppedEvents;
+        internal int DroppedEventCount => Volatile.Read(ref _droppedEvents);
 
         private EventLogWatcher? _eventWatcher;
         private readonly string _currentAssemblyName;
@@ -65,6 +78,9 @@ namespace MinimalFirewall
 
         public void Start()
         {
+            if (!FirewallRuntime.IsPolicyOwner || _disposed) return;
+            var stop = _eventStop.Token;
+            _eventWorker ??= Task.Run(() => ProcessEventQueueAsync(stop));
             if (_eventWatcher != null)
             {
                 if (!_eventWatcher.Enabled)
@@ -87,12 +103,17 @@ namespace MinimalFirewall
             catch (EventLogException ex)
             {
                 _logAction($"[EventListener ERROR] Permission denied reading Security log: {ex.Message}");
+                _eventWatcher?.Dispose();
+                _eventWatcher = null;
+                if (FirewallRuntime.IsService)
+                    throw new InvalidOperationException("The firewall service could not subscribe to the Security log.", ex);
                 MessageBox.Show("Could not start firewall event listener. Please run as Administrator.", "Permission Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
         public void Stop()
         {
+            if (!FirewallRuntime.IsPolicyOwner) return;
             if (_eventWatcher != null)
             {
                 _eventWatcher.Enabled = false;
@@ -109,49 +130,70 @@ namespace MinimalFirewall
 
         public void EnableAuditing()
         {
+            if (!FirewallRuntime.IsPolicyOwner) return;
             EnsureWfpAuditingEnabled();
         }
 
         public void DisableAuditing()
         {
+            if (!FirewallRuntime.IsPolicyOwner) return;
             DisableWfpAuditing();
         }
 
 
         private void OnEventRecordWritten(object? sender, EventRecordWrittenEventArgs e)
         {
-            if (e.EventRecord == null)
+            using var record = e.EventRecord;
+            if (record == null || _disposed || !FirewallRuntime.IsPolicyOwner)
             {
                 return;
             }
 
             try
             {
-                string xmlContent = e.EventRecord.ToXml();
+                string xmlContent = record.ToXml();
+                DateTime observedAt = record.TimeCreated?.ToUniversalTime() ?? DateTime.UtcNow;
 
                 // Culture-Invariant - Extract raw Direction integer from properties
                 int? rawDirectionCode = null;
-                if (e.EventRecord.Properties != null && e.EventRecord.Properties.Count > 2)
+                if (record.Properties != null && record.Properties.Count > 2)
                 {
                     try
                     {
-                        if (e.EventRecord.Properties[2].Value != null)
+                        if (record.Properties[2].Value != null)
                         {
-                            rawDirectionCode = Convert.ToInt32(e.EventRecord.Properties[2].Value);
+                            rawDirectionCode = Convert.ToInt32(record.Properties[2].Value);
                         }
                     }
                     catch { /* Ignore cast errors, fall back to XML parsing */ }
                 }
 
-                Task.Run(async () => await ProcessFirewallBlockEventAsync(xmlContent, rawDirectionCode));
+                if (!_eventQueue.Writer.TryWrite((xmlContent, rawDirectionCode, observedAt)))
+                {
+                    int dropped = Interlocked.Increment(ref _droppedEvents);
+                    if ((dropped & (dropped - 1)) == 0)
+                        _logAction($"[EventListener] Event queue full; {dropped} blocked events dropped.");
+                }
             }
             catch (EventLogException) { /* Ignore log read errors */ }
         }
 
-        private async Task ProcessFirewallBlockEventAsync(string xmlContent, int? rawDirectionCode)
+        private async Task ProcessEventQueueAsync(CancellationToken stop)
         {
+            try
+            {
+                await foreach (var item in _eventQueue.Reader.ReadAllAsync(stop))
+                    await ProcessFirewallBlockEventAsync(item.Xml, item.Direction, item.ObservedAt).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+        }
+
+        private async Task ProcessFirewallBlockEventAsync(string xmlContent, int? rawDirectionCode, DateTime observedAt)
+        {
+            if (_disposed) return;
             string appPath = string.Empty;
             string direction = string.Empty;
+            string notificationKey = string.Empty;
 
             try
             {
@@ -210,16 +252,25 @@ namespace MinimalFirewall
                     return;
                 }
 
-                string notificationKey = $"{appPath}|{direction}";
-                if (!_pendingNotifications.TryAdd(notificationKey, true))
+                (int SessionId, string UserSid) target;
+                if (FirewallRuntime.IsService) target = ServiceNotifications.LocateProcess(pidStr, observedAt);
+                else
+                {
+                    using var process = Process.GetCurrentProcess();
+                    using var identity = WindowsIdentity.GetCurrent();
+                    target = (process.SessionId, identity.User?.Value ?? "");
+                }
+                Guid eventId = FirewallRuntime.IsService ? Guid.NewGuid() : Guid.Empty;
+                notificationKey = $"{appPath}|{direction}|{target.SessionId}|{target.UserSid}";
+                if (!_pendingNotifications.TryAdd(notificationKey, eventId))
                 {
                     return;
                 }
 
                 // check if snoozed/locked down
-                if (!ShouldProcessEvent(appPath))
+                if (!ShouldProcessEvent(appPath, target.SessionId, target.UserSid))
                 {
-                    ClearPendingNotification(appPath, direction);
+                    _pendingNotifications.TryRemove(notificationKey, out _);
                     return;
                 }
 
@@ -235,14 +286,19 @@ namespace MinimalFirewall
                 // Ignore Noisy Services
                 if (IsNoisyService(serviceName))
                 {
-                    ClearPendingNotification(appPath, direction);
+                    _pendingNotifications.TryRemove(notificationKey, out _);
                     return;
                 }
 
                 firewallRulestatus existingRuleStatus = await _dataService.CheckfirewallRulestatusAsync(appPath, serviceName, direction);
+                if (_disposed)
+                {
+                    _pendingNotifications.TryRemove(notificationKey, out _);
+                    return;
+                }
                 if (existingRuleStatus == firewallRulestatus.MfwBlock)
                 {
-                    ClearPendingNotification(appPath, direction);
+                    _pendingNotifications.TryRemove(notificationKey, out _);
                     return;
                 }
 
@@ -253,19 +309,24 @@ namespace MinimalFirewall
                         _dataService.InvalidateRuleCache();
                         SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
                     }
-                    ClearPendingNotification(appPath, direction);
+                    _pendingNotifications.TryRemove(notificationKey, out _);
                     return;
                 }
 
                 if (CheckWildcardMatch(appPath, serviceName))
                 {
-                    ClearPendingNotification(appPath, direction);
+                    _pendingNotifications.TryRemove(notificationKey, out _);
                     return;
                 }
 
-                if (await CheckAutoAllowTrustedAsync(appPath, direction))
+                if (await CheckAutoAllowTrustedAsync(appPath, direction, target.UserSid))
                 {
-                    ClearPendingNotification(appPath, direction);
+                    _pendingNotifications.TryRemove(notificationKey, out _);
+                    return;
+                }
+                if (_disposed)
+                {
+                    _pendingNotifications.TryRemove(notificationKey, out _);
                     return;
                 }
 
@@ -285,6 +346,12 @@ namespace MinimalFirewall
 
                 var pendingVm = new PendingConnectionViewModel
                 {
+                    ServiceEventId = eventId,
+                    SourceSessionId = target.SessionId,
+                    TargetSessionId = target.SessionId,
+                    TargetUserSid = target.UserSid,
+                    SourceUserSid = target.UserSid,
+                    ObservedAt = observedAt,
                     ProcessId = pidStr,
                     CommandLine = commandLine,
                     ParentProcessId = parentPid,
@@ -307,7 +374,7 @@ namespace MinimalFirewall
                 _logAction($"[FATAL ERROR IN EVENT HANDLER] {ex.Message}");
                 if (!string.IsNullOrEmpty(appPath) && !string.IsNullOrEmpty(direction))
                 {
-                    ClearPendingNotification(appPath, direction);
+                    _pendingNotifications.TryRemove(notificationKey, out _);
                 }
             }
         }
@@ -394,7 +461,7 @@ namespace MinimalFirewall
             return false;
         }
 
-        private async Task<bool> CheckAutoAllowTrustedAsync(string appPath, string direction)
+        private async Task<bool> CheckAutoAllowTrustedAsync(string appPath, string direction, string sourceUserSid)
         {
             bool checkWhitelist = _appSettings.AutoAllowWhitelistedPublishers;
             bool checkOsTrust = _appSettings.AutoAllowSystemSignedApps;
@@ -406,7 +473,8 @@ namespace MinimalFirewall
 
             return await Task.Run(() =>
             {
-                if (IsInExcludedFolder(appPath))
+                if (_disposed) return false;
+                if ((FirewallRuntime.IsService && IsUnsafeSourceProfile(appPath, sourceUserSid)) || IsInExcludedFolder(appPath))
                 {
                     _logAction($"[AutoAllow] Skipped (excluded folder): {appPath}");
                     return false;
@@ -461,8 +529,7 @@ namespace MinimalFirewall
                     Action = allowAction,
                     AutoAllowedPublisher = matchedPublisher
                 };
-                BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload));
-                return true;
+                return !_disposed && BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload));
             });
         }
 
@@ -585,13 +652,21 @@ namespace MinimalFirewall
 
         public void ClearPendingNotification(string appPath, string direction, string remoteAddress, string remotePort, string protocol)
         {
-            if (string.IsNullOrEmpty(appPath) || string.IsNullOrEmpty(direction))
+            ClearPendingNotification(appPath, direction);
+        }
+
+        public void ClearPendingNotification(PendingConnectionViewModel pending)
+        {
+            if (pending.ServiceEventId == Guid.Empty)
             {
+                ClearPendingNotification(pending.AppPath, pending.Direction);
                 return;
             }
-
-            string key = $"{appPath}|{direction}|{remoteAddress}|{remotePort}|{protocol}";
-            _pendingNotifications.TryRemove(key, out _);
+            foreach (var entry in _pendingNotifications)
+            {
+                if (entry.Value == pending.ServiceEventId)
+                    _pendingNotifications.TryRemove(entry.Key, out _);
+            }
         }
 
         public void ClearPendingNotification(string appPath, string direction)
@@ -607,21 +682,22 @@ namespace MinimalFirewall
             string keyPrefix = broadKey + "|";
             foreach (var key in _pendingNotifications.Keys)
             {
-                if (key.StartsWith(keyPrefix, StringComparison.Ordinal))
+                if (key.StartsWith(keyPrefix, StringComparison.OrdinalIgnoreCase))
                 {
                     _pendingNotifications.TryRemove(key, out _);
                 }
             }
         }
 
-        public void SnoozeNotificationsForApp(string appPath, TimeSpan duration)
+        public void SnoozeNotificationsForApp(string appPath, TimeSpan duration, int? sessionId = null, string userSid = "")
         {
             if (string.IsNullOrWhiteSpace(appPath) || duration <= TimeSpan.Zero)
             {
                 return;
             }
 
-            _snoozedApps[appPath] = duration == TimeSpan.MaxValue
+            string key = sessionId.HasValue ? $"{appPath}|{sessionId.Value}|{userSid}" : appPath;
+            _snoozedApps[key] = duration == TimeSpan.MaxValue
                 ? DateTime.MaxValue
                 : DateTime.UtcNow.Add(duration);
         }
@@ -632,24 +708,51 @@ namespace MinimalFirewall
             _logAction("[EventListener] Cleared all snoozes.");
         }
 
-        private bool ShouldProcessEvent(string appPath)
+        private bool ShouldProcessEvent(string appPath, int sessionId, string userSid)
         {
             if (string.IsNullOrEmpty(appPath))
             {
                 return false;
             }
 
-            if (_snoozedApps.TryGetValue(appPath, out DateTime snoozeUntil))
+            foreach (string key in new[] { appPath, $"{appPath}|{sessionId}|{userSid}" })
             {
-                if (DateTime.UtcNow < snoozeUntil)
+                if (_snoozedApps.TryGetValue(key, out DateTime snoozeUntil))
                 {
-                    return false;
-                }
+                    if (DateTime.UtcNow < snoozeUntil) return false;
 
-                _snoozedApps.TryRemove(appPath, out _);
+                    _snoozedApps.TryRemove(key, out _);
+                }
             }
 
             return _isLockdownEnabled();
+        }
+
+        internal static bool IsUnsafeSourceProfile(string path, string userSid)
+        {
+            if (string.IsNullOrEmpty(userSid)) return true;
+            if (userSid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20") return false;
+            try
+            {
+                using var profile = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + userSid);
+                if (profile?.GetValue("ProfileImagePath") is not string root) return true;
+                root = Environment.ExpandEnvironmentVariables(root);
+                string[] folders = ["Downloads", "Desktop", @"AppData\Local\Temp", @"AppData\Local\Microsoft\Windows\INetCache", @"AppData\Roaming\Microsoft\Windows\Start Menu"];
+                if (folders.Any(folder => path.StartsWith(Path.Combine(root, folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))) return true;
+                using var shell = Microsoft.Win32.Registry.Users.OpenSubKey(userSid + @"\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
+                foreach (string name in new[] { "Desktop", "{374DE290-123F-4565-9164-39C4925E467B}", "Start Menu", "Cache" })
+                {
+                    if (shell?.GetValue(name, null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames) is not string value) continue;
+                    value = value.Replace("%USERPROFILE%", root, StringComparison.OrdinalIgnoreCase)
+                        .Replace("%LOCALAPPDATA%", Path.Combine(root, "AppData", "Local"), StringComparison.OrdinalIgnoreCase)
+                        .Replace("%APPDATA%", Path.Combine(root, "AppData", "Roaming"), StringComparison.OrdinalIgnoreCase);
+                    value = Environment.ExpandEnvironmentVariables(value);
+                    if (value.Contains('%') || path.StartsWith(Path.TrimEndingDirectorySeparator(value) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                return false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException) { return true; }
         }
 
         private static string ParseDirectionFromCode(int directionCode)
@@ -721,7 +824,17 @@ namespace MinimalFirewall
 
         public void Dispose()
         {
+            if (_disposed) return;
+            _disposed = true;
+            _eventQueue.Writer.TryComplete();
+            _eventStop.Cancel();
             Stop();
+            if (_eventWorker != null)
+            {
+                try { _eventWorker.Wait(TimeSpan.FromSeconds(5)); }
+                catch (AggregateException) { }
+            }
+            _eventStop.Dispose();
             GC.SuppressFinalize(this);
         }
     }
