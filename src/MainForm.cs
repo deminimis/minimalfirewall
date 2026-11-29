@@ -1515,31 +1515,36 @@ namespace MinimalFirewall
                 token = ResetScanToken();
             }
 
+            StatusForm? statusForm = null;
             try
             {
                 if (showStatusWindow && Visible)
                 {
-                    _auditStatusForm = new StatusForm("Scanning for system changes...", _appSettings);
-                    var progressIndicator = new Progress<int>(p => _auditStatusForm?.UpdateProgress(p));
-                    _auditStatusForm.Show(this);
-                    progress = progressIndicator;
+                    _auditStatusForm?.Close();
+                    var scanStatus = new StatusForm("Scanning for system changes...", _appSettings);
+                    statusForm = _auditStatusForm = scanStatus;
+                    progress = new Progress<int>(p =>
+                    {
+                        if (!scanStatus.IsDisposed) scanStatus.UpdateProgress(p);
+                    });
+                    scanStatus.Show(this);
                 }
                 await _mainViewModel.ScanForSystemChangesAsync(token, progress);
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested || Disposing || IsDisposed)
+            {
+                // A newer scan or shutdown superseded this request. Keep the last successful result.
+            }
+            catch (Exception ex)
+            {
+                _activityLogger.LogException("Audit refresh", ex);
+                if (!Disposing && !IsDisposed && !token.IsCancellationRequested)
+                    auditControl1.ShowRefreshError(ex.Message);
+            }
             finally
             {
-                if (token.IsCancellationRequested)
-                {
-                    _mainViewModel.SystemChanges.Clear();
-                    auditControl1.ApplySearchFilter();
-                    GC.Collect();
-                }
-                if (_auditStatusForm?.IsDisposed == false)
-                {
-                    _auditStatusForm?.Close();
-                }
-
-                _auditStatusForm = null;
+                if (statusForm?.IsDisposed == false) statusForm.Close();
+                if (ReferenceEquals(_auditStatusForm, statusForm)) _auditStatusForm = null;
             }
         }
 
