@@ -19,6 +19,7 @@ internal static class ServiceInstallation
     private const string RunKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValue = "MinimalFirewall";
     private const string LegacyTask = "MinimalFirewall Startup";
+    private const int TaskNotFound = unchecked((int)0x80070002);
     private static readonly string BinaryRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "MinimalFirewall", "Service");
     private static readonly string DataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "MinimalFirewall");
     private static readonly string[] PolicyFiles = ["settings.json", "wildcard_rules.json", "foreign_rules_baseline.json", "known_state.json", "temporary_rules.json", "trusted_publishers.json", "rule_timestamps.json"];
@@ -361,11 +362,6 @@ internal static class ServiceInstallation
         controller.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
     }
 
-    private static void BackupLegacyTask()
-    {
-        BackupLegacyTaskCore();
-    }
-
     internal static bool HasLegacyStartupTask
     {
         get
@@ -374,8 +370,7 @@ internal static class ServiceInstallation
             WithTaskScheduler(folder =>
             {
                 object? task = null;
-                try { task = folder.GetTask(LegacyTask); exists = true; }
-                catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002)) { }
+                try { task = FindLegacyTask(folder); exists = task != null; }
                 finally { if (task != null) Marshal.ReleaseComObject(task); }
             });
             return exists;
@@ -391,14 +386,15 @@ internal static class ServiceInstallation
         DeleteLegacyTask();
     }
 
-    private static void BackupLegacyTaskCore()
+    private static void BackupLegacyTask()
     {
         WithTaskScheduler(folder =>
         {
             object? task = null;
             try
             {
-                task = folder.GetTask(LegacyTask);
+                task = FindLegacyTask(folder);
+                if (task == null) return;
                 string target = Path.Combine(DataRoot, "legacy-startup-task.xml");
                 RejectReparsePoints(target);
                 if (!File.Exists(target))
@@ -407,7 +403,6 @@ internal static class ServiceInstallation
                     System.Xml.Linq.XDocument.Parse(xml).Save(target);
                 }
             }
-            catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002)) { }
             finally { if (task != null) Marshal.ReleaseComObject(task); }
         });
     }
@@ -415,8 +410,15 @@ internal static class ServiceInstallation
     private static void DeleteLegacyTask() => WithTaskScheduler(folder =>
     {
         try { folder.DeleteTask(LegacyTask, 0); }
-        catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002)) { }
+        catch (Exception ex) when (ex.HResult == TaskNotFound) { }
     });
+
+    private static object? FindLegacyTask(dynamic folder)
+    {
+        // COM interop maps this HRESULT to FileNotFoundException on .NET.
+        try { return folder.GetTask(LegacyTask); }
+        catch (Exception ex) when (ex.HResult == TaskNotFound) { return null; }
+    }
 
     private static void WithTaskScheduler(Action<dynamic> action)
     {
