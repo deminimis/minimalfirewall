@@ -41,6 +41,7 @@ namespace MinimalFirewall
         private readonly object _automationLock = new();
         private volatile bool _automationStopping;
         private readonly object _systemChangesLock = new();
+        private readonly SemaphoreSlim _auditScanGate = new(1, 1);
 
         public TrafficMonitorViewModel TrafficMonitorViewModel { get; }
         public ObservableCollection<PendingConnectionViewModel> PendingConnections { get; } = [];
@@ -559,10 +560,14 @@ namespace MinimalFirewall
                 ThrowIfAutomationStopped(token);
                 Interlocked.Increment(ref _activeScans);
             }
+            bool entered = false;
+            bool mustRetryBaseline = false;
             try
             {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _automationLifetime.Token);
             token = linked.Token;
+            await _auditScanGate.WaitAsync(token);
+            entered = true;
             ThrowIfAutomationStopped(token);
             if (!FirewallRuntime.IsPolicyOwner)
             {
@@ -579,13 +584,21 @@ namespace MinimalFirewall
                         if (offset >= page.Count || page.Changes.Count == 0) break;
                     }
                 }
-                else changes = await Task.Run(() => _firewallSentryService.CheckForChanges(progress, token), token);
+                else
+                {
+                    // Without policy ownership the sentry has no rule watcher, so an incremental scan is always empty.
+                    _firewallSentryService.ResetBaseline();
+                    changes = await Task.Run(() => _firewallSentryService.CheckForChanges(progress, token), token);
+                }
                 ThrowIfAutomationStopped(token);
                 lock (_systemChangesLock) { SystemChanges.Clear(); SystemChanges.AddRange(changes); }
                 SystemChangesUpdated?.Invoke();
                 return;
             }
-            var incrementalChanges = await Task.Run(() => _firewallSentryService.CheckForChanges(progress, token), token);
+            // The sentry forgets the events a scan consumes; if the scan is abandoned, rebuild the baseline next time.
+            mustRetryBaseline = true;
+            bool isBaseline = false;
+            var incrementalChanges = await Task.Run(() => _firewallSentryService.CheckForChanges(out isBaseline, progress, token), token);
             if (token.IsCancellationRequested)
             {
                 return;
@@ -593,6 +606,8 @@ namespace MinimalFirewall
 
             if (incrementalChanges.Count == 0)
             {
+                // An empty baseline usually means the firewall API was unavailable; retry it on the next scan.
+                mustRetryBaseline = isBaseline;
                 return; // Nothing to update
             }
 
@@ -678,6 +693,8 @@ namespace MinimalFirewall
             ThrowIfAutomationStopped(token);
             lock (_systemChangesLock)
             {
+            // A rebuilt baseline is the complete rule list; drop entries for rules deleted while unwatched.
+            if (isBaseline) SystemChanges.Clear();
             foreach (var change in incrementalChanges)
             {
                 if (change.Type == ChangeType.Deleted)
@@ -705,12 +722,18 @@ namespace MinimalFirewall
             var currentRuleNames = SystemChanges.Select(c => c.Name).ToList();
             ThrowIfAutomationStopped(token);
             _snapshotService.SaveSnapshot(currentRuleNames);
+            mustRetryBaseline = false;
             }
 
             ThrowIfAutomationStopped(token);
             SystemChangesUpdated?.Invoke();
             }
-            finally { Interlocked.Decrement(ref _activeScans); }
+            finally
+            {
+                if (mustRetryBaseline) _firewallSentryService.ResetBaseline();
+                if (entered) _auditScanGate.Release();
+                Interlocked.Decrement(ref _activeScans);
+            }
         }
 
         public async Task RebuildBaselineAsync()

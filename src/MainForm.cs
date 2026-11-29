@@ -287,6 +287,12 @@ namespace MinimalFirewall
                 });
                 success = true;
             }
+            catch (Exception ex) when (stoppedPortable)
+            {
+                // This window restarts below, so Settings cannot report the failure afterwards.
+                Messenger.MessageBox($"Could not change the background service.\n\n{ex.Message}\n\nMinimal Firewall will restart.",
+                    "Service error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
             finally
             {
                 if (success || stoppedPortable)

@@ -4,10 +4,21 @@ using MinimalFirewall;
 
 internal static class AuditChecks
 {
-    internal static void Run()
+    internal static void Run(bool portable = false)
     {
         FirewallRuntime.Initialize(service: false);
-        using var client = FirewallRuntime.Client ?? throw new InvalidOperationException("The audit probe requires an installed service.");
+        using var client = FirewallRuntime.Client;
+        if (portable)
+        {
+            // Simulate an unprivileged portable UI without uninstalling the machine service.
+            typeof(FirewallRuntime).GetProperty(nameof(FirewallRuntime.UsesService), BindingFlags.Static | BindingFlags.NonPublic)!
+                .SetValue(null, false);
+            typeof(FirewallRuntime).GetProperty(nameof(FirewallRuntime.Client), BindingFlags.Static | BindingFlags.NonPublic)!
+                .SetValue(null, null);
+            CheckPortableBaseline();
+            return;
+        }
+        else if (client == null) throw new InvalidOperationException("The audit probe requires an installed service.");
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.EnableVisualStyles();
         var failures = new List<Exception>();
@@ -31,7 +42,7 @@ internal static class AuditChecks
         if (failures.Count != 0) throw new AggregateException(failures);
 
         // Break only the probe client's connection. The installed service stays running.
-        client.Dispose();
+        client!.Dispose();
         var failed = Refresh();
         WaitFor(() => failed.IsCompleted);
         failed.GetAwaiter().GetResult();
@@ -39,6 +50,28 @@ internal static class AuditChecks
             grid.Rows.Count != rows || failures.Count != 0)
             throw new InvalidOperationException("A failed refresh must preserve Audit rows and stay inside the UI error handler.");
         Console.WriteLine($"Audit probe passed: {rows} rows, overlapping refreshes, and a handled client disconnect.");
+    }
+
+    private static void CheckPortableBaseline()
+    {
+        var rules = new FirewallRuleService();
+        var settings = new AppSettings();
+        var log = new UserActivityLogger();
+        using var wildcards = new WildcardRuleService();
+        var publishers = new PublisherWhitelistService();
+        var data = new FirewallDataService(rules, wildcards, new UwpService(rules), new RuleTimestampService());
+        using var sentry = new FirewallSentryService(rules, settings);
+        using var listener = new FirewallEventListenerService(data, wildcards, () => false, log.LogDebug, settings, publishers);
+        using var actions = new FirewallActionsService(rules, log, listener, sentry, publishers, wildcards, data);
+        using var tasks = new BackgroundFirewallTaskService(actions, log, wildcards, data);
+        using var view = new MainViewModel(rules, wildcards, tasks, data, sentry, new Firewall.Traffic.ViewModels.TrafficMonitorViewModel(), listener, settings, log, actions);
+        for (int refresh = 0; refresh < 2; refresh++)
+        {
+            view.ScanForSystemChangesAsync(CancellationToken.None).GetAwaiter().GetResult();
+            if (view.GetSystemChangesSnapshot().Count == 0)
+                throw new InvalidOperationException($"Portable Audit refresh {refresh + 1} must return a full baseline.");
+        }
+        Console.WriteLine($"Portable Audit probe passed: {view.GetSystemChangesSnapshot().Count} rows after repeated refresh.");
     }
 
     private static T Field<T>(object owner, string name) =>

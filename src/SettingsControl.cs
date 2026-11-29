@@ -358,6 +358,7 @@ namespace MinimalFirewall
                 return;
             }
 
+            bool wasLoading = _loadingSettings;
             _loadingSettings = true;
             try
             {
@@ -370,7 +371,8 @@ namespace MinimalFirewall
                 darkModeSwitch.Enabled = !autoThemeSwitch.Checked;
                 popupsSwitch.Checked = _appSettings.IsPopupsEnabled;
                 loggingSwitch.Checked = _appSettings.IsLoggingEnabled;
-                autoRefreshTextBox.Text = _appSettings.AutoRefreshIntervalMinutes.ToString();
+                // Service state pushes reload this view; keep an interval the user is still typing (saved on Leave).
+                if (!autoRefreshTextBox.Focused) autoRefreshTextBox.Text = _appSettings.AutoRefreshIntervalMinutes.ToString();
                 trafficMonitorSwitch.Checked = _appSettings.IsTrafficMonitorEnabled;
                 showAppIconsSwitch.Checked = _appSettings.ShowAppIcons;
                 autoAllowWhitelistedPublishersCheck.Checked = _appSettings.AutoAllowWhitelistedPublishers;
@@ -381,7 +383,7 @@ namespace MinimalFirewall
                     dnsRefreshNumericUpDown.Minimum, dnsRefreshNumericUpDown.Maximum);
                 RefreshServiceStatus();
             }
-            finally { _loadingSettings = false; }
+            finally { _loadingSettings = wasLoading; }
         }
 
         private void RefreshServiceStatus()
@@ -554,6 +556,7 @@ namespace MinimalFirewall
                     _startupService.SetStartup(startOnStartupSwitch.Checked);
                     _appSettings.StartOnSystemStartup = startOnStartupSwitch.Checked;
                 }
+                catch (Win32Exception ex) when (ex.NativeErrorCode == 1223) { LoadSettingsToUI(); }
                 catch (Exception ex)
                 {
                     Messenger.MessageBox($"Could not change startup registration.\n\n{ex.Message}", "Startup error", MessageBoxButtons.OK, MessageBoxIcon.Error);

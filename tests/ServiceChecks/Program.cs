@@ -17,6 +17,7 @@ internal static class Program
     private static void Main(string[] args)
     {
         if (args.Contains("--audit-probe")) { AuditChecks.Run(); return; }
+        if (args.Contains("--portable-audit-probe")) { AuditChecks.Run(portable: true); return; }
         if (args.Contains("--service-ping"))
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
