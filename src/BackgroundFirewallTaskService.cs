@@ -118,6 +118,14 @@ namespace MinimalFirewall
             return true;
         }
 
+        internal async Task ExecuteTaskAsync(FirewallTask task, CancellationToken token = default)
+        {
+            token.ThrowIfCancellationRequested();
+            task.Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!EnqueueTask(task)) throw new InvalidOperationException("The firewall task could not be queued.");
+            await task.Completion.Task.WaitAsync(token).ConfigureAwait(false);
+        }
+
         private async Task ProcessQueueAsync()
         {
             try
@@ -173,6 +181,7 @@ namespace MinimalFirewall
         {
             SafeInvoke(StatusChanged, task.Description);
             TaskResult result = TaskResult.None;
+            Exception? failure = null;
 
             try
             {
@@ -188,15 +197,12 @@ namespace MinimalFirewall
                 }
                 else
                 {
-                    _activityLogger.LogDebug($"[Warning] No handler registered for task type: {task.TaskType}");
+                    throw new InvalidOperationException($"No handler registered for task type: {task.TaskType}");
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                throw; // Allow main loop to catch this
             }
             catch (COMException comEx)
             {
+                failure = comEx;
                 RecordOperationFailure(comEx);
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}-COM",
@@ -204,6 +210,7 @@ namespace MinimalFirewall
             }
             catch (InvalidComObjectException invComEx)
             {
+                failure = invComEx;
                 RecordOperationFailure(invComEx);
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}-InvalidCOM",
@@ -211,6 +218,7 @@ namespace MinimalFirewall
             }
             catch (Exception ex)
             {
+                failure = ex;
                 RecordOperationFailure(ex);
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}",
@@ -228,7 +236,7 @@ namespace MinimalFirewall
                     _activityLogger.LogDebug($"[Cache] Invalidated MFW Rules cache after task batch completed.");
                 }
 
-                if (result.RequiresWildcardRefresh && queueCount == 0)
+                if (result.RequiresWildcardRefresh)
                 {
                     SafeInvoke(WildcardRulesChanged);
                 }
@@ -236,6 +244,8 @@ namespace MinimalFirewall
                 SafeInvoke(QueueCountChanged, queueCount);
                 Interlocked.Decrement(ref _outstandingWork);
                 SignalIdleIfQuiescent();
+                if (failure == null) task.Completion?.TrySetResult();
+                else task.Completion?.TrySetException(failure);
             }
         }
 
@@ -419,9 +429,7 @@ namespace MinimalFirewall
                 [FirewallTaskType.RemoveWildcardDefinitionOnly] = new ActionHandler<DeleteWildcardRulePayload>(
                 p => _actionsService.RemoveWildcardDefinitionOnly(p.Wildcard), TaskResult.WildcardOnly),
                 [FirewallTaskType.DeleteallFirewallRules] = new ActionHandler<object>(
-                _ => _actionsService.DeleteallFirewallRules(), TaskResult.CacheOnly),
-                [FirewallTaskType.ImportRules] = new AsyncActionHandler<ImportRulesPayload>(
-                async p => await _actionsService.ImportRulesAsync(p.JsonContent, p.Replace), TaskResult.CacheOnly)
+                    _ => _actionsService.DeleteallFirewallRules(), TaskResult.CacheOnly)
             };
             return map;
         }

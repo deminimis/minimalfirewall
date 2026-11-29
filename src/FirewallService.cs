@@ -78,6 +78,7 @@ internal sealed class FirewallService : ServiceBase
 
 internal sealed class ServiceEngine : IDisposable
 {
+    private readonly Guid _instanceId = Guid.NewGuid();
     private readonly AppSettings _settings = AppSettings.Load();
     private readonly UserActivityLogger _logger;
     private readonly FirewallDataService _data;
@@ -209,7 +210,7 @@ internal sealed class ServiceEngine : IDisposable
             + (peer.IsAdministratorAccount ? _listener.DroppedEventCount : 0));
         return new() { LockedDown = MainViewModel.IsLockedDown, Policy = MachinePolicy.Read(_settings),
             Pending = snapshot.Pending, DroppedNotifications = dropped,
-            Revision = snapshot.Revision, RulesRevision = Interlocked.Read(ref _rulesRevision) };
+            InstanceId = _instanceId, Revision = snapshot.Revision, RulesRevision = Interlocked.Read(ref _rulesRevision) };
     }
 
     private async Task ServeAsync(NamedPipeServerStream pipe, CancellationToken stop)
@@ -295,11 +296,9 @@ internal sealed class ServiceEngine : IDisposable
                     if (task.Payload is CreateAdvancedRulePayload advanced && advanced.ServiceEventId != Guid.Empty)
                         pending = _notifications.Get(advanced.ServiceEventId, peer);
                     if (task.Payload is ImportRulesPayload import)
-                        await _actions.ImportRulesAsync(import.JsonContent, import.Replace).WaitAsync(stop).ConfigureAwait(false);
+                        await _actions.ImportRulesAsync(import.JsonContent, import.Replace, stop).ConfigureAwait(false);
                     else
-                        _tasks.EnqueueTask(task);
-                    await _tasks.WhenIdleAsync().WaitAsync(stop).ConfigureAwait(false);
-                    if (_tasks.TakeLastOperationFailure() is { } failure) throw new InvalidOperationException(failure.Message, failure);
+                        await _tasks.ExecuteTaskAsync(task, stop).ConfigureAwait(false);
                     if (pending != null) _notifications.Resolve(pending, allMatching);
                     break;
                 case ServiceOperation.ToggleLockdown:
@@ -309,14 +308,10 @@ internal sealed class ServiceEngine : IDisposable
                 case ServiceOperation.CreateWildcardAndResolve:
                     var wildcard = request.Payload.Deserialize<WildcardDecision>() ?? throw new InvalidDataException("Missing wildcard decision.");
                     var wildcardPending = _notifications.Get(wildcard.ServiceEventId, peer);
-                    _tasks.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcard.Rule));
-                    await _tasks.WhenIdleAsync().WaitAsync(stop).ConfigureAwait(false);
-                    if (_tasks.TakeLastOperationFailure() is { } wildcardFailure) throw new InvalidOperationException(wildcardFailure.Message, wildcardFailure);
-                    _tasks.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection,
+                    await _tasks.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcard.Rule), stop).ConfigureAwait(false);
+                    await _tasks.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.ProcessPendingConnection,
                         new ProcessPendingConnectionPayload { PendingConnection = wildcardPending,
-                            Decision = wildcard.Rule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow" }));
-                    await _tasks.WhenIdleAsync().WaitAsync(stop).ConfigureAwait(false);
-                    if (_tasks.TakeLastOperationFailure() is { } decisionFailure) throw new InvalidOperationException(decisionFailure.Message, decisionFailure);
+                            Decision = wildcard.Rule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow" }), stop).ConfigureAwait(false);
                     _notifications.Resolve(wildcardPending, allMatching: true);
                     break;
                 case ServiceOperation.TemporaryAllowAll:

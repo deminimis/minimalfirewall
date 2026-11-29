@@ -18,14 +18,10 @@ internal sealed class ServiceWildcardMonitor : IDisposable
         SingleReader = true,
         FullMode = BoundedChannelFullMode.Wait
     });
-    private readonly object _cacheGate = new();
-    private readonly HashSet<string> _seen = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Queue<string> _paths = new();
     private ManagementEventWatcher? _watcher;
     private Task? _worker;
     private int _rescan;
     private int _disposed;
-    private long _generation;
 
     internal ServiceWildcardMonitor(Func<string, WildcardRule?> match,
         Action<string, WildcardRule> apply, Action<Exception> onError)
@@ -51,7 +47,6 @@ internal sealed class ServiceWildcardMonitor : IDisposable
     internal void Refresh()
     {
         if (Volatile.Read(ref _disposed) != 0) return;
-        lock (_cacheGate) { _generation++; _seen.Clear(); _paths.Clear(); }
         Interlocked.Exchange(ref _rescan, 1);
         _pending.Writer.TryWrite(0); // Wake an idle consumer; a full channel already wakes it.
     }
@@ -59,22 +54,10 @@ internal sealed class ServiceWildcardMonitor : IDisposable
     internal void ApplyPath(string path)
     {
         if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(path)) return;
-        long generation;
-        lock (_cacheGate)
-        {
-            if (_seen.Contains(path)) return;
-            generation = _generation;
-        }
         try
         {
             WildcardRule? rule = _match(path);
             if (rule != null) _apply(path, rule);
-            lock (_cacheGate)
-            {
-                if (generation != _generation || !_seen.Add(path)) return;
-                _paths.Enqueue(path);
-                if (_paths.Count > 2048) _seen.Remove(_paths.Dequeue());
-            }
         }
         catch (Exception ex) { Report(ex); }
     }

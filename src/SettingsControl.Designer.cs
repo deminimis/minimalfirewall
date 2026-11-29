@@ -642,7 +642,7 @@ namespace MinimalFirewall
             // dnsRefreshNumericUpDown
             // 
             dnsRefreshNumericUpDown.Location = new Point(122, 275);
-            dnsRefreshNumericUpDown.Maximum = new decimal(new int[] { 120, 0, 0, 0 });
+            dnsRefreshNumericUpDown.Maximum = 1440;
             dnsRefreshNumericUpDown.Minimum = new decimal(new int[] { 1, 0, 0, 0 });
             dnsRefreshNumericUpDown.Name = "dnsRefreshNumericUpDown";
             dnsRefreshNumericUpDown.Size = new Size(64, 23);

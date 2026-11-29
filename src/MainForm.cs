@@ -61,6 +61,7 @@ namespace MinimalFirewall
         private readonly bool _startMinimized;
         private bool _lockdownExitConfirmed;
         private long _serviceRevision = -1;
+        private Guid _serviceInstance;
         private long _serviceRulesRevision = -1;
         private bool _changingService;
         private StatusForm? _auditStatusForm = null;
@@ -228,7 +229,14 @@ namespace MinimalFirewall
 
         private void ApplyServiceState(ServiceState state)
         {
-            if (_changingService || state.Revision < _serviceRevision) return;
+            if (_changingService || !FirewallRuntime.Client!.IsCurrentInstance(state)) return;
+            if (state.InstanceId != _serviceInstance)
+            {
+                _serviceInstance = state.InstanceId;
+                _serviceRevision = -1;
+                _serviceRulesRevision = -1;
+            }
+            if (state.Revision < _serviceRevision) return;
             _serviceRevision = state.Revision;
             _appSettings.ApplyMachinePolicy(state.Policy);
             _mainViewModel.ApplyServiceState(state);

@@ -1949,7 +1949,7 @@ namespace MinimalFirewall
                 var vm = new AdvancedRuleViewModel
                 {
                     Name = safeName,
-                    ApplicationName = string.IsNullOrEmpty(serviceNameToUse) ? appPath : "",
+                    ApplicationName = appPath,
                     ServiceName = !string.IsNullOrEmpty(serviceNameToUse) ? serviceNameToUse : "",
                     Direction = dir,
                     Status = act == Actions.Allow ? "Allow" : "Block",
@@ -1975,6 +1975,7 @@ namespace MinimalFirewall
                 catch (Exception ex)
                 {
                     activityLogger.LogException($"ApplyWildcardMatch-CreateRule-{baseName}", ex);
+                    if (FirewallRuntime.IsService) throw;
                 }
             }
 
@@ -2133,7 +2134,7 @@ namespace MinimalFirewall
             return JsonSerializer.Serialize(container, ExportContainerJsonContext.Default.ExportContainer);
         }
 
-        public async Task ImportRulesAsync(string jsonContent, bool replace)
+        public async Task ImportRulesAsync(string jsonContent, bool replace, CancellationToken token = default)
         {
             if (FirewallRuntime.UsesService)
             {
@@ -2142,24 +2143,19 @@ namespace MinimalFirewall
                 return;
             }
             FirewallRuntime.EnsurePolicyWriter();
-            if (BackgroundTaskService == null)
-            {
-                activityLogger.LogDebug("[Import] BackgroundTaskService is not available.");
-                return;
-            }
+            var queue = BackgroundTaskService ?? throw new InvalidOperationException("The firewall task queue is unavailable.");
 
             try
             {
                 var container = JsonSerializer.Deserialize(jsonContent, ExportContainerJsonContext.Default.ExportContainer);
                 if (container == null)
                 {
-                    activityLogger.LogDebug("[Import] Failed to deserialize JSON content.");
-                    return;
+                    throw new InvalidDataException("The rule export is empty.");
                 }
 
                 if (replace)
                 {
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.DeleteallFirewallRules, new object()));
+                    await queue.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.DeleteallFirewallRules, new object()), token);
                 }
 
                 foreach (var ruleVm in container.AdvancedRules ?? [])
@@ -2167,23 +2163,21 @@ namespace MinimalFirewall
                     if (ruleVm == null) continue;
                     ruleVm.ApplicationName = PathResolver.ConvertFromEnvironmentPath(ruleVm.ApplicationName);
                     var payload = new CreateAdvancedRulePayload { ViewModel = ruleVm, InterfaceTypes = ruleVm.InterfaceTypes, IcmpTypesAndCodes = ruleVm.IcmpTypesAndCodes };
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.CreateAdvancedRule, payload));
+                    await queue.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.CreateAdvancedRule, payload), token);
                 }
 
                 foreach (var wildcardRule in container.WildcardRules ?? [])
                 {
                     wildcardRule.FolderPath = PathResolver.ConvertFromEnvironmentPath(wildcardRule.FolderPath);
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcardRule));
+                    await queue.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcardRule), token);
                 }
-
-                // Wait for the queue to drain
-                await BackgroundTaskService.WhenIdleAsync();
 
                 activityLogger.LogChange("Rules Imported", $"Imported {container.AdvancedRules?.Count ?? 0} advanced rules and {container.WildcardRules?.Count ?? 0} wildcard rules. Replace: {replace}");
             }
             catch (JsonException ex)
             {
                 activityLogger.LogException("ImportRules", ex);
+                throw;
             }
         }
     }

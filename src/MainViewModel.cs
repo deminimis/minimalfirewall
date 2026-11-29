@@ -778,15 +778,16 @@ namespace MinimalFirewall
                 return;
             }
 
+            bool queued = false;
             switch (firstRule.Type)
             {
                 case RuleType.Program:
                     var appPayload = new ApplyApplicationRulePayload { AppPaths = [firstRule.ApplicationName], Action = action };
-                    _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload, $"Applying: {action} to {item.Name}"));
+                    queued = _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload, $"Applying: {action} to {item.Name}"));
                     break;
                 case RuleType.Service:
                     var servicePayload = new ApplyServiceRulePayload { ServiceName = firstRule.ServiceName, Action = action };
-                    _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyServiceRule, servicePayload, $"Applying: {action} to Service {item.Name}"));
+                    queued = _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyServiceRule, servicePayload, $"Applying: {action} to Service {item.Name}"));
                     break;
                 case RuleType.UWP:
                     string pfn = string.Empty;
@@ -817,11 +818,12 @@ namespace MinimalFirewall
                     {
                         var uwpApp = new UwpApp { Name = item.Name, PackageFamilyName = pfn };
                         var uwpPayload = new ApplyUwpRulePayload { UwpApps = [uwpApp], Action = action };
-                        _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyUwpRule, uwpPayload, $"Applying: {action} to UWP {item.Name}"));
+                        queued = _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyUwpRule, uwpPayload, $"Applying: {action} to UWP {item.Name}"));
                     }
                     break;
             }
 
+            if (!queued || !FirewallRuntime.IsPolicyOwner) return;
             FirewallActionsService.ParseActionString(action, out Actions parsedAction, out Directions parsedDirection);
             var ruleToUpdate = AllAggregatedRules.FirstOrDefault(r => r == item);
             if (ruleToUpdate != null)

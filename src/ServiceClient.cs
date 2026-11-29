@@ -6,9 +6,25 @@ internal sealed class ServiceClient : IDisposable
 {
     internal const string PipeName = "MinimalFirewall.Service.v1";
     private readonly CancellationTokenSource _stop = new();
+    private readonly object _instanceGate = new();
+    private Guid? _subscribedInstance;
     internal event Action<ServiceState>? StateChanged;
     internal event Action<string>? ConnectionChanged;
-    internal void NotifyState(ServiceState? state) { if (state != null) StateChanged?.Invoke(state); }
+    internal void NotifyState(ServiceState? state)
+    {
+        if (state != null && IsCurrentInstance(state)) StateChanged?.Invoke(state);
+    }
+
+    internal void NotifySubscriptionState(ServiceState state)
+    {
+        lock (_instanceGate) _subscribedInstance = state.InstanceId;
+        StateChanged?.Invoke(state);
+    }
+
+    internal bool IsCurrentInstance(ServiceState state)
+    {
+        lock (_instanceGate) return !_subscribedInstance.HasValue || _subscribedInstance.Value == state.InstanceId;
+    }
     private Task? _subscription;
 
     internal static async Task CheckReadyAsync()
@@ -98,7 +114,7 @@ internal sealed class ServiceClient : IDisposable
                     {
                         ServiceResponse message = await ServiceWire.ReadAsync<ServiceResponse>(pipe, _stop.Token).ConfigureAwait(false);
                         if (!message.Success) throw new IOException(message.Error);
-                        if (message.State is { } state) StateChanged?.Invoke(state);
+                        if (message.State is { } state) NotifySubscriptionState(state);
                     }
                 }
                 catch (OperationCanceledException) when (_stop.IsCancellationRequested) { break; }

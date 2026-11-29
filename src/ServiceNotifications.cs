@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -28,13 +27,17 @@ internal sealed class ServiceNotifications
             int pid = value.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
                 ? int.Parse(value[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture)
                 : int.Parse(value, CultureInfo.InvariantCulture);
-            using var process = Process.GetProcessById(pid);
-            if (process.StartTime.ToUniversalTime() > observedAt.ToUniversalTime()) return (0, "");
             using var handle = OpenProcess(0x1000, false, pid);
-            if (handle.IsInvalid || !OpenProcessToken(handle, 0x0008, out var token)) return (0, "");
+            if (handle.IsInvalid || !GetProcessTimes(handle, out var created, out _, out _, out _)) return (0, "");
+            long createdAt = ((long)created.dwHighDateTime << 32) | (uint)created.dwLowDateTime;
+            if (DateTime.FromFileTimeUtc(createdAt) > observedAt.ToUniversalTime()) return (0, "");
+            if (!OpenProcessToken(handle, 0x0008, out var token)) return (0, "");
             using (token)
             using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
-                return (process.SessionId, identity.User?.Value ?? "");
+            {
+                if (!GetTokenInformation(token, 12, out int sessionId, sizeof(int), out _) || sessionId < 0) return (0, "");
+                return (sessionId, identity.User?.Value ?? "");
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception
             or FormatException or OverflowException or UnauthorizedAccessException) { return (0, ""); }
@@ -195,7 +198,18 @@ internal sealed class ServiceNotifications
     private static extern uint WTSGetActiveConsoleSessionId();
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int processId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(SafeProcessHandle process,
+        out System.Runtime.InteropServices.ComTypes.FILETIME created,
+        out System.Runtime.InteropServices.ComTypes.FILETIME exited,
+        out System.Runtime.InteropServices.ComTypes.FILETIME kernel,
+        out System.Runtime.InteropServices.ComTypes.FILETIME user);
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass,
+        out int value, int informationLength, out int returnLength);
 }

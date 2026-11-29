@@ -374,7 +374,8 @@ namespace MinimalFirewall
                 autoAllowSystemSignedAppsCheck.Checked = _appSettings.AutoAllowSystemSignedApps;
                 auditAlertsSwitch.Checked = _appSettings.AlertOnForeignRules;
                 managePublishersButton.Enabled = true;
-                dnsRefreshNumericUpDown.Value = _appSettings.DnsRefreshIntervalMinutes > 0 ? _appSettings.DnsRefreshIntervalMinutes : 4;
+                dnsRefreshNumericUpDown.Value = Math.Clamp(_appSettings.DnsRefreshIntervalMinutes > 0 ? _appSettings.DnsRefreshIntervalMinutes : 4,
+                    dnsRefreshNumericUpDown.Minimum, dnsRefreshNumericUpDown.Maximum);
                 RefreshServiceStatus();
             }
             finally { _loadingSettings = false; }

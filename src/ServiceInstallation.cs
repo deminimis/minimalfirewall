@@ -113,7 +113,7 @@ internal static class ServiceInstallation
                 controller.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
             }
             ServiceClient.CheckReadyAsync().GetAwaiter().GetResult();
-            SetSessionStartup(true);
+            SetSessionStartup(!existed || oldStartup != null);
             // Keep the old startup task until both replacement paths have succeeded.
             DeleteLegacyTask();
         }

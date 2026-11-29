@@ -286,6 +286,7 @@ public enum FirewallTaskType
 
 public class FirewallTask
 {
+    internal TaskCompletionSource? Completion { get; set; }
     public FirewallTaskType TaskType { get; set; }
     public object Payload { get; set; }
     public string Description { get; set; }

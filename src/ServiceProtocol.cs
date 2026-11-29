@@ -102,6 +102,7 @@ internal sealed record WildcardDecision(Guid ServiceEventId, WildcardRule Rule);
 
 internal sealed record ServiceState
 {
+    public Guid InstanceId { get; init; }
     public long Revision { get; init; }
     public long RulesRevision { get; init; }
     public bool LockedDown { get; init; }

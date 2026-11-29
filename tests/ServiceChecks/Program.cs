@@ -27,6 +27,7 @@ internal static class Program
         CheckNotifications();
         InstallationChecks.Run();
         CheckHeadlessWildcards();
+        CheckServiceRestart();
         CheckSessionMutex();
         UiChecks.Run();
         Console.WriteLine("Service checks passed: framing, identity, tasks, notifications, settings, and writer guards.");
@@ -45,14 +46,29 @@ internal static class Program
         using var monitor = new ServiceWildcardMonitor(_ => rule, (_, match) => applied.Add(match.Action), failures.Add);
         monitor.ApplyPath(@"C:\Synthetic\tool.exe");
         monitor.ApplyPath(@"c:\synthetic\TOOL.exe");
-        Assert(applied.SequenceEqual(new[] { "Allow (Outgoing)" }), "Wildcard application must work without any UI and deduplicate process paths.");
+        Assert(applied.SequenceEqual(new[] { "Allow (Outgoing)", "Allow (Outgoing)" }),
+            "Each process start must check native wildcard rules again after a native rule is removed.");
         rule.Action = "Block (Outgoing)";
         monitor.Refresh();
         monitor.ApplyPath(@"C:\Synthetic\tool.exe");
-        Assert(applied.Last() == "Block (Outgoing)" && applied.Count == 2, "Changing a definition must apply Block without an open UI.");
+        Assert(applied.Last() == "Block (Outgoing)" && applied.Count == 3, "Changing a definition must apply Block without an open UI.");
         Assert(failures.Count == 0, "Synthetic wildcard application must succeed.");
         Assert(FirewallEventListenerService.IsUnsafeSourceProfile(@"C:\Tools\app.exe", ""), "Unknown process identities must never be auto-authorized.");
         Assert(FirewallEventListenerService.IsUnsafeSourceProfile(@"C:\Tools\app.exe", FirstSid), "Unknown user profiles must fail closed.");
+    }
+
+    private static void CheckServiceRestart()
+    {
+        using var client = new ServiceClient();
+        var previous = new ServiceState { InstanceId = Guid.NewGuid(), Revision = 100 };
+        var restarted = new ServiceState { InstanceId = Guid.NewGuid(), Revision = 1 };
+        var received = new List<ServiceState>();
+        client.StateChanged += received.Add;
+        client.NotifySubscriptionState(previous);
+        client.NotifySubscriptionState(restarted);
+        client.NotifyState(previous);
+        Assert(received.SequenceEqual(new[] { previous, restarted }) && !client.IsCurrentInstance(previous),
+            "Reconnect must accept the new service and discard stale command responses.");
     }
 
     private static void CheckSessionMutex()
