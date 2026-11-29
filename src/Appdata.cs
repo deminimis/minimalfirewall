@@ -92,6 +92,20 @@ namespace MinimalFirewall
 
         internal static string GetLegacyConfigDirectory() => _activeRootDirectory;
 
+        internal static void MigrateUserPreferences(string legacyDirectory)
+            => CopyMissingUserPreferences(legacyDirectory, _standardAppDataDirectory);
+
+        internal static void CopyMissingUserPreferences(string legacyDirectory, string userDirectory)
+        {
+            Directory.CreateDirectory(userDirectory);
+            foreach (string name in new[] { "settings.json", "dashboard_layout.json", "notifier_layout.json", "app_integrity.json", "uwp_apps.json" })
+            {
+                string source = Path.Combine(legacyDirectory, name);
+                string destination = Path.Combine(userDirectory, name);
+                if (File.Exists(source) && !File.Exists(destination)) File.Copy(source, destination);
+            }
+        }
+
         public static string GetExeDirectory() => _exeDirectory;
         public static string GetStandardAppDataDirectory() => _standardAppDataDirectory;
 

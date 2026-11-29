@@ -27,6 +27,24 @@ internal static class InstallationChecks
                 throw new InvalidOperationException("Only declared runtime dependencies may be staged as SYSTEM code.");
             var bundle = ServiceInstallation.SelectRuntimeFiles(executable, bundled: true);
             if (!bundle.SequenceEqual(new[] { executable })) throw new InvalidOperationException("A single-file bundle must not promote loose DLLs.");
+            string userDirectory = Path.Combine(directory, "user-preferences");
+            Directory.CreateDirectory(userDirectory);
+            File.WriteAllText(Path.Combine(directory, "settings.json"), "legacy settings");
+            File.WriteAllText(Path.Combine(directory, "notifier_layout.json"), "legacy layout");
+            File.WriteAllText(Path.Combine(userDirectory, "settings.json"), "retained settings");
+            try
+            {
+                ConfigPathManager.CopyMissingUserPreferences(directory, userDirectory);
+                ConfigPathManager.CopyMissingUserPreferences(directory, userDirectory);
+                if (File.ReadAllText(Path.Combine(userDirectory, "settings.json")) != "retained settings" ||
+                    File.ReadAllText(Path.Combine(userDirectory, "notifier_layout.json")) != "legacy layout")
+                    throw new InvalidOperationException("Preference migration must preserve existing files and support retries.");
+            }
+            finally
+            {
+                foreach (string file in Directory.EnumerateFiles(userDirectory)) File.Delete(file);
+                Directory.Delete(userDirectory);
+            }
             File.Delete(manifestPath);
             try { ServiceInstallation.SelectRuntimeFiles(executable, bundled: false); }
             catch (FileNotFoundException) { return; }

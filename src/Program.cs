@@ -46,7 +46,9 @@ internal static class Program
             }
             if (args.Length >= 1 && args[0] == "--install-service")
             {
-                ServiceInstallation.Install(args.Length > 1 ? args[1] : ConfigPathManager.GetLegacyConfigDirectory());
+                string legacy = args.Length > 1 ? args[1] : ConfigPathManager.GetLegacyConfigDirectory();
+                ConfigPathManager.MigrateUserPreferences(legacy);
+                ServiceInstallation.Install(legacy);
                 return 0;
             }
             if (args.Length == 1 && args[0] == "--uninstall-service")
@@ -97,7 +99,8 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            if (!args.Contains("--service")) HandleException(ex);
+            if (args.Any(a => a is "--install-service" or "--uninstall-service" or "--elevated-command")) Console.Error.WriteLine(ex);
+            else if (!args.Contains("--service")) HandleException(ex);
             return 1;
         }
     }

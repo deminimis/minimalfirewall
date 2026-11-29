@@ -271,6 +271,7 @@ namespace MinimalFirewall
                     Program.ReleasePolicyOwnership();
                 }
                 using var installer = new ServiceClient();
+                if (install) ConfigPathManager.MigrateUserPreferences(ConfigPathManager.GetLegacyConfigDirectory());
                 await installer.ExecuteAsync(new()
                 {
                     Operation = install ? ServiceOperation.Install : ServiceOperation.Uninstall,
