@@ -40,4 +40,6 @@ Build with Visual Studio MSBuild because firewall COM references require full-fr
 
 Checks exercise framed transport, real pipe identity, command authorization, task payloads, session isolation, bounded notification state, read-only guards, policy settings, and the Settings layout. They do not install a service or mutate Windows Firewall. Run the real-pipe checks outside a restricted-token sandbox; session-zero CI checks rejection of noninteractive clients instead.
 
+After installation, an elevated terminal can run `ServiceChecks.exe --live-wildcard-probe` with every UI closed. This opt-in check temporarily adds a wildcard definition scoped to a disposable test directory, starts a harmless sleeping executable, verifies that the service creates its native Block rule, and removes the definition, rules, process, and files in `finally`. It tests the running service rather than the synthetic callbacks used by the default checks.
+
 Before release, exercise installation, repair, rollback, uninstall, UAC cancellation, two interactive sessions, logoff/reconnect, service restart, and wildcard application while no UI is connected. Compare resource usage with the [baseline protocol](service-session-baseline.md). A short capture or synthetic transport test does not establish production memory, latency, or zero notification loss.

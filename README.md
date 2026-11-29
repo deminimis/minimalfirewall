@@ -52,7 +52,7 @@ The program is designed to be intuitive. For a concise user guide, see the [wiki
     
 - **Light & Dark Themes:** A clean, modern user interface that's easy on the eyes, day or night, with DPI scaling support for multi-monitor setups.
     
-- **100% Local and Private:** Minimal Firewall contains no telemetry, does not connect to the internet (unless you enable auto-trust publishers/Windows to check certificates), and stores all rules and logs locally in your `%LocalAppData%` folder.
+- **100% Local and Private:** Minimal Firewall contains no telemetry and keeps data on this computer. Portable configuration stays beside the executable; per-user UI data uses `%LocalAppData%\MinimalFirewall`, and shared service policy uses `%ProgramData%\MinimalFirewall`. Actual rules remain in Windows Firewall. Certificate checks can contact certificate authorities when automatic trust is enabled.
     
 - **Portable or service-backed:** Run an elevated portable instance, or install the optional SYSTEM service from Settings for per-session UIs and monitoring without an open UI. All rules remain native Windows Firewall rules; no custom driver is installed. See [service installation and recovery](docs/service-session-architecture.md).
     
