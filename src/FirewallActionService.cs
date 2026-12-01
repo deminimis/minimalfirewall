@@ -777,45 +777,132 @@ namespace MinimalFirewall
 
         // Block rules take precedence over allow rules in Windows Firewall, so two
         // program-less block rules cut all traffic without touching the user's rules.
-        public bool IsBlockAllTrafficEnabled()
+        private static bool IsExpectedBlockAllRule(
+            string ruleName,
+            NET_FW_RULE_DIRECTION_ expectedDirection)
         {
-            var rule = FirewallRuleService.GetRuleByName(BlockAllOutboundRuleName);
-            if (rule == null)
-            {
-                return false;
-            }
+            INetFwRule2? rule = null;
 
             try
             {
-                return rule.Enabled;
+                rule = FirewallRuleService.GetRuleByName(ruleName);
+
+                return rule != null &&
+                       rule.Enabled &&
+                       rule.Direction == expectedDirection &&
+                       rule.Action == NET_FW_ACTION_.NET_FW_ACTION_BLOCK &&
+                       rule.Protocol == ProtocolTypes.Any.Value &&
+                       string.IsNullOrWhiteSpace(rule.ApplicationName) &&
+                       string.IsNullOrWhiteSpace(rule.serviceName);
+            }
+            catch (COMException)
+            {
+                return false;
             }
             finally
             {
-                Marshal.ReleaseComObject(rule);
+                if (rule != null)
+                {
+                    Marshal.ReleaseComObject(rule);
+                }
             }
+        }
+
+        public bool IsBlockAllTrafficEnabled()
+        {
+            return
+                IsExpectedBlockAllRule(
+                    BlockAllOutboundRuleName,
+                    NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT) &&
+                IsExpectedBlockAllRule(
+                    BlockAllInboundRuleName,
+                    NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN);
         }
 
         public void SetBlockAllTraffic(bool enable)
         {
-            const string description = "Blocks all network traffic, including allowed programs, until turned off from the Minimal Firewall tray menu.";
-            ManageSystemRule(BlockAllOutboundRuleName, description, "", "", ProtocolTypes.Any.Value, "*", "*", enable,
-                NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT, NET_FW_ACTION_.NET_FW_ACTION_BLOCK);
-            ManageSystemRule(BlockAllInboundRuleName, description, "", "", ProtocolTypes.Any.Value, "*", "*", enable,
-                NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN, NET_FW_ACTION_.NET_FW_ACTION_BLOCK);
+            const string description =
+                "Blocks all network traffic, including allowed programs, until " +
+                "turned off from the Minimal Firewall tray menu.";
 
-            // ManageSystemRule only logs failures: read the state back so the user is told when nothing changed.
+            ManageSystemRule(
+                BlockAllOutboundRuleName,
+                description,
+                "",
+                "",
+                ProtocolTypes.Any.Value,
+                "*",
+                "*",
+                enable,
+                NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT,
+                NET_FW_ACTION_.NET_FW_ACTION_BLOCK);
+
+            ManageSystemRule(
+                BlockAllInboundRuleName,
+                description,
+                "",
+                "",
+                ProtocolTypes.Any.Value,
+                "*",
+                "*",
+                enable,
+                NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN,
+                NET_FW_ACTION_.NET_FW_ACTION_BLOCK);
+
             if (IsBlockAllTrafficEnabled() != enable)
             {
-                SafeShowMessageBox("Failed to change the Block All Traffic rules.\nCheck debug_log.txt for details.",
-                    "Block All Traffic", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (enable)
+                {
+                    // Do not leave a partial block-all configuration behind 
+                    ManageSystemRule(
+                        BlockAllOutboundRuleName,
+                        description,
+                        "",
+                        "",
+                        ProtocolTypes.Any.Value,
+                        "*",
+                        "*",
+                        false);
+
+                    ManageSystemRule(
+                        BlockAllInboundRuleName,
+                        description,
+                        "",
+                        "",
+                        ProtocolTypes.Any.Value,
+                        "*",
+                        "*",
+                        false);
+                }
+
+                SafeShowMessageBox(
+                    enable
+                        ? "Block All Traffic could not be fully enabled. Any partially " +
+                          "created Block All rules were removed.\nCheck debug_log.txt " +
+                          "for details."
+                        : "Block All Traffic could not be fully disabled. One of its " +
+                          "rules may still exist.\nCheck debug_log.txt for details.",
+                    "Block All Traffic",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+
                 return;
             }
 
-            activityLogger.LogChange("Block All Traffic", enable ? "Enabled" : "Disabled");
+            activityLogger.LogChange(
+                "Block All Traffic",
+                enable ? "Enabled" : "Disabled");
         }
 
         private static bool IsBlockAllRuleName(string name) =>
-            name == BlockAllOutboundRuleName || name == BlockAllInboundRuleName;
+            string.Equals(
+                name,
+                BlockAllOutboundRuleName,
+                StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(
+                name,
+                BlockAllInboundRuleName,
+                StringComparison.OrdinalIgnoreCase);
 
         private void ManageCryptoServiceRule(bool enable)
         {
