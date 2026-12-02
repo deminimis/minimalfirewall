@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -26,7 +27,7 @@ namespace MinimalFirewall
 
         // Every alert carries the app name and icon so users can tell it apart from a look-alike window.
         private const string AppTitlePrefix = "Minimal Firewall - ";
-        private static readonly Lazy<Icon?> _appIcon = new(() => Environment.ProcessPath is string path ? Icon.ExtractAssociatedIcon(path) : null);
+        private static readonly Icon? AppIcon = LoadAppIcon();
         private ContextMenuStrip? _ignoreMenu;
 
 
@@ -36,12 +37,27 @@ namespace MinimalFirewall
         private bool _isDarkMode;
         private System.Windows.Forms.Timer? _allowDelayTimer;
 
+        private static Icon? LoadAppIcon()
+        {
+            try
+            {
+                using var stream = Assembly.GetExecutingAssembly()
+                    .GetManifestResourceStream("MinimalFirewall.logo.ico");
+                return stream == null ? null : new Icon(stream);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[WARN] Failed to load the alert icon: {ex.Message}");
+                return null;
+            }
+        }
+
         private void ApplyAppIdentity()
         {
-            ShowIcon = true;
-            if (_appIcon.Value is Icon icon)
+            ShowIcon = AppIcon != null;
+            if (AppIcon != null)
             {
-                Icon = icon;
+                Icon = AppIcon;
             }
         }
 
