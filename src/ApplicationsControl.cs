@@ -513,11 +513,17 @@ public sealed class ApplicationsControl : UserControl
                 var row =
                     _applications.Rows[Math.Max(0, selectedIndex)];
 
-                _applications.CurrentCell =
+                DataGridViewCell? targetCell =
                     selectedColumn != null &&
+                    _applications.Columns.Contains(selectedColumn) &&
                     _applications.Columns[selectedColumn]!.Visible
                         ? row.Cells[selectedColumn]
                         : FirstVisibleCell(row);
+
+                if (targetCell != null)
+                {
+                    _applications.CurrentCell = targetCell;
+                }
 
                 row.Selected = true;
 
