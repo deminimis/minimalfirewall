@@ -51,15 +51,19 @@ namespace MinimalFirewall
         public static List<T> GetAllRulesMapped<T>(Func<INetFwRule2, T> mapper)
         {
             var mappedList = new List<T>();
-            INetFwPolicy2 firewallPolicy = GetLocalPolicy();
-            if (firewallPolicy?.Rules == null)
-            {
-                return mappedList;
-            }
+            INetFwPolicy2? firewallPolicy = null;
+            INetFwRules? comRules = null;
 
-            var comRules = firewallPolicy.Rules;
             try
             {
+                firewallPolicy = GetLocalPolicy();
+                comRules = firewallPolicy.Rules;
+
+                if (comRules == null)
+                {
+                    return mappedList;
+                }
+
                 foreach (INetFwRule2 rule in comRules)
                 {
                     if (rule == null)
@@ -73,14 +77,16 @@ namespace MinimalFirewall
                     }
                     catch (Exception ex)
                     {
-                        // Ignore rules that fail to map
-                        Debug.WriteLine($"[WARN] GetAllRulesMapped: Failed to map firewall rule: {ex.Message}");
+                        Debug.WriteLine(
+                            $"[WARN] GetAllRulesMapped: Failed to map firewall rule: {ex.Message}");
                     }
                     finally
                     {
                         Marshal.ReleaseComObject(rule);
                     }
                 }
+
+                return mappedList;
             }
             finally
             {
@@ -94,7 +100,6 @@ namespace MinimalFirewall
                     Marshal.ReleaseComObject(firewallPolicy);
                 }
             }
-            return mappedList;
         }
 
         private sealed record ApplicationReplacementPlan

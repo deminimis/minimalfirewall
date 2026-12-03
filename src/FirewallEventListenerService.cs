@@ -19,10 +19,11 @@ namespace MinimalFirewall
         private const string SecurityLogName = "Security";
         private const string WfpAuditSubcategoryGuid = "{0CCE9226-69AE-11D9-BED3-505054503030}";
 
-        // WFP Raw Direction Codes (Culture Invariant)
-        // 0 is always Inbound, 1 is always Outbound, regardless of Windows Language.
-        private const int FwpDirectionInbound = 0;
-        private const int FwpDirectionOutbound = 1;
+        // WFP_DIRECTION values are culture-invariant:
+        // 0 = outbound, 1 = inbound.
+        private const int FwpDirectionOutbound = 0;
+        private const int FwpDirectionInbound = 1;
+
 
         private const string DirectionInboundCode = "%%14592";
         private const string DirectionOutboundCode = "%%14593";
@@ -155,7 +156,7 @@ namespace MinimalFirewall
 
             try
             {
-                // Parse official 5157 fields with fallback to legacy names
+                // Parse official Event 5157 fields.
                 string rawAppPath = GetValueFromXml(xmlContent, "Application");
                 string sourceAddress = GetValueFromXml(xmlContent, "SourceAddress");
                 string sourcePort = GetValueFromXml(xmlContent, "SourcePort");
@@ -165,43 +166,89 @@ namespace MinimalFirewall
                 string layerRtid = GetValueFromXml(xmlContent, "LayerRTID");
                 string layerId = GetValueFromXml(xmlContent, "LayerId");
 
-                // Store legacy remote fields separately for fallback after direction derivation
+                // Older field names are retained as fallbacks.
+                string legacyLocalAddress = GetValueFromXml(xmlContent, "LocalAddress");
+                string legacyLocalPort = GetValueFromXml(xmlContent, "LocalPort");
                 string legacyRemoteAddress = GetValueFromXml(xmlContent, "RemoteAddress");
                 string legacyRemotePort = GetValueFromXml(xmlContent, "RemotePort");
-                if (string.IsNullOrEmpty(filterRtid)) filterRtid = GetValueFromXml(xmlContent, "FilterId");
 
-                // Use LayerRTID as primary layer id for direction detection, with LayerId as fallback
-                string primaryLayerId = !string.IsNullOrEmpty(layerRtid) ? layerRtid : layerId;
-
-                // Reliable Direction extraction using LayerId (bypasses OS language localization issues)
-                if (primaryLayerId == "48" || primaryLayerId == "50") direction = DirectionOutbound;
-                else if (primaryLayerId == "44" || primaryLayerId == "46") direction = DirectionInbound;
-                else if (rawDirectionCode.HasValue) direction = ParseDirectionFromCode(rawDirectionCode.Value);
-                else direction = ParseDirection(GetValueFromXml(xmlContent, "Direction"));
-
-                // Derive local/remote endpoint fields from direction
-                // Outgoing: local = source, remote = destination
-                // Incoming: local = destination, remote = source
-                string localAddress, localPort, remoteAddress, remotePort;
-                if (direction == DirectionOutbound)
+                if (string.IsNullOrEmpty(filterRtid))
                 {
-                    localAddress = sourceAddress;
-                    localPort = sourcePort;
-                    remoteAddress = destAddress;
-                    remotePort = destPort;
+                    filterRtid = GetValueFromXml(xmlContent, "FilterId");
+                }
+
+                string primaryLayerId = !string.IsNullOrEmpty(layerRtid)
+                    ? layerRtid
+                    : layerId;
+
+                // Prefer the event's explicit Direction field.
+                direction = ParseDirection(
+                    GetValueFromXml(xmlContent, "Direction"));
+
+                // Fall back to the culture-invariant FWP_DIRECTION value.
+                if (direction is not (DirectionInbound or DirectionOutbound) &&
+                    rawDirectionCode.HasValue)
+                {
+                    direction = ParseDirectionFromCode(rawDirectionCode.Value);
+                }
+
+                // Final fallback for events where Direction could not be read.
+                if (direction is not (DirectionInbound or DirectionOutbound))
+                {
+                    direction = primaryLayerId switch
+                    {
+                        "44" or "46" => DirectionInbound,
+                        "48" or "50" => DirectionOutbound,
+                        _ => "Unknown"
+                    };
+                }
+
+                if (direction is not (DirectionInbound or DirectionOutbound))
+                {
+                    _logAction(
+                        $"[EventListener] Suppressed malformed 5157 event: " +
+                        $"direction could not be determined. Layer='{primaryLayerId}', " +
+                        $"rawDirection='{rawDirectionCode?.ToString() ?? "(none)"}'.");
+                    return;
+                }
+
+                // For outbound events, Source is local and Destination is remote.
+                // For inbound events, Source is remote and Destination is local.
+                string localAddress;
+                string localPort;
+                string remoteAddress;
+                string remotePort;
+
+                if (direction == DirectionInbound)
+                {
+                    localAddress = FirstEventValue(
+                        destAddress,
+                        legacyLocalAddress);
+                    localPort = FirstEventValue(
+                        destPort,
+                        legacyLocalPort);
+                    remoteAddress = FirstEventValue(
+                        sourceAddress,
+                        legacyRemoteAddress);
+                    remotePort = FirstEventValue(
+                        sourcePort,
+                        legacyRemotePort);
                 }
                 else
                 {
-                    localAddress = destAddress;
-                    localPort = destPort;
-                    remoteAddress = sourceAddress;
-                    remotePort = sourcePort;
+                    localAddress = FirstEventValue(
+                        sourceAddress,
+                        legacyLocalAddress);
+                    localPort = FirstEventValue(
+                        sourcePort,
+                        legacyLocalPort);
+                    remoteAddress = FirstEventValue(
+                        destAddress,
+                        legacyRemoteAddress);
+                    remotePort = FirstEventValue(
+                        destPort,
+                        legacyRemotePort);
                 }
-
-                // Apply legacy remote fields as fallback for missing destination fields
-                // This ensures the old RemoteAddress/RemotePort map to the remote endpoint regardless of direction
-                if (string.IsNullOrEmpty(remoteAddress)) remoteAddress = legacyRemoteAddress;
-                if (string.IsNullOrEmpty(remotePort)) remotePort = legacyRemotePort;
 
                 string protocol = GetValueFromXml(xmlContent, "Protocol");
                 string filterId = filterRtid;
@@ -341,6 +388,15 @@ namespace MinimalFirewall
             }
         }
 
+        private static string FirstEventValue(
+            string primary,
+            string fallback)
+        {
+            return string.IsNullOrWhiteSpace(primary) ||
+                   primary is "-" or "N/A"
+                ? fallback
+                : primary;
+        }
 
         private string ResolveAppPath(string rawPath)
         {
@@ -540,32 +596,31 @@ namespace MinimalFirewall
             return false;
         }
 
-        private bool IsNetworkNoise(string remoteIp)
+        private static bool IsNetworkNoise(string remoteIp)
         {
-            if (string.IsNullOrEmpty(remoteIp))
+            if (!IPAddress.TryParse(
+                    remoteIp,
+                    out IPAddress? address))
             {
                 return false;
             }
 
-            // Filter out Broadcasts 
-            if (remoteIp == "255.255.255.255")
+            if (address.Equals(IPAddress.Broadcast))
             {
                 return true;
             }
 
-            // Filter out Multicasts
-            if (remoteIp.StartsWith("224.") || remoteIp.StartsWith("239."))
+            byte[] bytes = address.GetAddressBytes();
+
+            if (address.AddressFamily ==
+                    System.Net.Sockets.AddressFamily.InterNetwork)
             {
-                return true;
+                return bytes[0] is >= 224 and <= 239;
             }
 
-            // Filter out IPv6 Multicasts 
-            if (remoteIp.StartsWith("ff", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return false;
+            return address.AddressFamily ==
+                       System.Net.Sockets.AddressFamily.InterNetworkV6 &&
+                   bytes[0] == 0xFF;
         }
 
         private void EnsureWfpAuditingEnabled()
@@ -612,16 +667,7 @@ namespace MinimalFirewall
             }
         }
 
-        public void ClearPendingNotification(string appPath, string direction, string remoteAddress, string remotePort, string protocol)
-        {
-            if (string.IsNullOrEmpty(appPath) || string.IsNullOrEmpty(direction))
-            {
-                return;
-            }
-
-            string key = $"{appPath}|{direction}|{remoteAddress}|{remotePort}|{protocol}";
-            _pendingNotifications.TryRemove(key, out _);
-        }
+        
 
         public void ClearPendingNotification(string appPath, string direction)
         {

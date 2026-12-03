@@ -643,24 +643,36 @@ namespace MinimalFirewall
         {
             SafeInvoke(() =>
             {
-                bool alreadyInPopupQueue = _popupQueue.Any(p =>
-                    string.Equals(p.AppPath, pending?.AppPath, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(p.Direction, pending?.Direction, StringComparison.OrdinalIgnoreCase));
-
-                if (alreadyInPopupQueue)
+                if (!_appSettings.IsPopupsEnabled)
                 {
-                    _activityLogger.LogDebug($"Ignoring duplicate pending connection for {pending?.AppPath} (in popup queue)");
                     return;
                 }
 
-                if (_appSettings.IsPopupsEnabled)
+                lock (_popupLock)
                 {
-                    lock (_popupLock)
+                    bool alreadyQueued = _popupQueue.Any(p =>
+                        string.Equals(
+                            p.AppPath,
+                            pending.AppPath,
+                            StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(
+                            p.Direction,
+                            pending.Direction,
+                            StringComparison.OrdinalIgnoreCase));
+
+                    if (alreadyQueued)
                     {
-                        _popupQueue.Enqueue(pending!);
+                        _activityLogger.LogDebug(
+                            $"Ignoring duplicate pending connection for " +
+                            $"{pending.AppPath} (in popup queue).");
+
+                        return;
                     }
-                    BeginInvoke(new Action(ProcessNextPopup));
+
+                    _popupQueue.Enqueue(pending);
                 }
+
+                BeginInvoke(new Action(ProcessNextPopup));
             });
         }
 
@@ -1212,6 +1224,14 @@ namespace MinimalFirewall
             _autoRefreshTimer = null;
 
             _mainViewModel.ClearRulesData();
+
+            foreach (var pending in _mainViewModel.PendingConnections.ToList())
+            {
+                _eventListenerService.ClearPendingNotification(
+                    pending.AppPath,
+                    pending.Direction);
+            }
+
             _mainViewModel.PendingConnections.Clear();
             _mainViewModel.SystemChanges.Clear();
             auditControl1.ApplySearchFilter();
