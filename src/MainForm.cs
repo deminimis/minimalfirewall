@@ -60,7 +60,7 @@ namespace MinimalFirewall
         private bool _isRefreshingData = false;
         private bool _isSentryServiceStarted = false;
         private readonly bool _startMinimized;
-        private bool _lockdownExitConfirmed;
+       
         private StatusForm? _auditStatusForm = null;
         private CancellationTokenSource? _scanCts = null;
         private System.Windows.Forms.Timer? _trayBlinkTimer;
@@ -1130,8 +1130,7 @@ namespace MinimalFirewall
 
         private void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
         {
-            // Windows first queries every window; another application may still cancel shutdown.
-            // Do not save UI settings or re-enter Application.Exit during that query.
+            // Never interrupt or delay a Windows shutdown
             if (e.CloseReason == CloseReason.WindowsShutDown)
             {
                 _isWindowsShuttingDown = true;
@@ -1142,81 +1141,45 @@ namespace MinimalFirewall
             bool isNormal = WindowState == FormWindowState.Normal;
             _appSettings.WindowLocation = isNormal ? Location : RestoreBounds.Location;
             _appSettings.WindowSize = isNormal ? Size : RestoreBounds.Size;
-            _appSettings.WindowState = WindowState == FormWindowState.Maximized ? (int)FormWindowState.Maximized : (int)FormWindowState.Normal;
+            _appSettings.WindowState = WindowState == FormWindowState.Maximized
+                ? (int)FormWindowState.Maximized
+                : (int)FormWindowState.Normal;
 
             settingsControl1.SaveSettingsFromUI();
-            bool isExiting = !(_appSettings.CloseToTray && e.CloseReason == CloseReason.UserClosing);
 
-            if (!isExiting)
+            if (_appSettings.CloseToTray &&
+                e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
                 Hide();
                 notifyIcon?.Visible = true;
                 _ = PrepareForTrayAsync();
+                return;
             }
-            else
-            {
-                if (!ConfirmExitWithLockdown(e.CloseReason))
-                {
-                    e.Cancel = true;
-                    return;
-                }
-                _autoRefreshTimer?.Dispose();
-                _autoRefreshTimer = null;
 
-                _scanCts?.Cancel();
-                foreach (var timer in _tabUnloadTimers.Values)
-                {
-                    timer.Dispose();
-                }
-                _tabUnloadTimers.Clear();
-                _mainViewModel.PendingConnections.CollectionChanged -= PendingConnections_CollectionChanged;
-                _mainViewModel.PopupRequired -= OnPopupRequired;
-                _mainViewModel.RulePopupRequired -= OnRulePopupRequired;
-                _mainViewModel.DashboardActionProcessed -=
-                    OnDashboardActionProcessed;
-                _mainViewModel.SystemChangesUpdated -=
-                    OnSystemChangesUpdated;
-                _backgroundTaskService.QueueCountChanged -= OnQueueCountChanged;
-                _backgroundTaskService.WildcardRulesChanged -= OnWildcardRulesChanged;
-                Application.Exit();
+            _autoRefreshTimer?.Dispose();
+            _autoRefreshTimer = null;
+            _scanCts?.Cancel();
+
+            foreach (var timer in _tabUnloadTimers.Values)
+            {
+                timer.Dispose();
             }
+
+            _tabUnloadTimers.Clear();
+
+            _mainViewModel.PendingConnections.CollectionChanged -= PendingConnections_CollectionChanged;
+            _mainViewModel.PopupRequired -= OnPopupRequired;
+            _mainViewModel.RulePopupRequired -= OnRulePopupRequired;
+            _mainViewModel.DashboardActionProcessed -= OnDashboardActionProcessed;
+            _mainViewModel.SystemChangesUpdated -= OnSystemChangesUpdated;
+            _backgroundTaskService.QueueCountChanged -= OnQueueCountChanged;
+            _backgroundTaskService.WildcardRulesChanged -= OnWildcardRulesChanged;
+
+            Application.Exit();
         }
 
-        // Lockdown sets Windows' default outbound action to Block, which persists after exit.
-        // Without the app no prompt appears, so unknown apps lose network access silently.
-        private bool ConfirmExitWithLockdown(CloseReason reason)
-        {
-            if (_lockdownExitConfirmed ||
-                (reason != CloseReason.UserClosing && reason != CloseReason.ApplicationExitCall) ||
-                !MainViewModel.IsLockedDown)
-            {
-                return true;
-            }
-
-            var result = Messenger.MessageBox(
-                "Lockdown Mode is still active.\n\n" +
-                "After exit, Windows keeps blocking outbound connections for apps without an allow rule, " +
-                "and no prompt will appear.\n\n" +
-                "Yes: disable Lockdown and exit.\nNo: keep Lockdown and exit.\nCancel: keep Minimal Firewall running.",
-                "Exit Minimal Firewall",
-                MessageBoxButtons.YesNoCancel,
-                MessageBoxIcon.Warning);
-
-            if (result == DialogResult.Cancel)
-            {
-                return false;
-            }
-
-            if (result == DialogResult.Yes &&
-                !_mainViewModel.ToggleLockdownMode())
-            {
-                return false;
-            }
-
-            _lockdownExitConfirmed = true;
-            return true;
-        }
+        
 
         private async void OnTrafficMonitorSettingChanged()
         {
