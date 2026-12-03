@@ -39,17 +39,19 @@ namespace MinimalFirewall
 
         public void AddRule(WildcardRule rule)
         {
+            ArgumentNullException.ThrowIfNull(rule);
+
             _lock.EnterWriteLock();
             try
             {
-                // Check for duplicates
-                if (!_rules.Any(r => r.FolderPath.Equals(rule.FolderPath, StringComparison.OrdinalIgnoreCase) &&
-                                     r.ExeName.Equals(rule.ExeName, StringComparison.OrdinalIgnoreCase)))
+                if (_rules.Any(existing => RulesEqual(existing, rule)))
                 {
-                    _rules.Add(rule);
-                    UpdateCacheForRule(rule); 
-                    SaveRules();
+                    return;
                 }
+
+                _rules.Add(rule);
+                UpdateCacheForRule(rule);
+                SaveRules();
             }
             finally
             {
@@ -57,32 +59,37 @@ namespace MinimalFirewall
             }
         }
 
-        public void UpdateRule(WildcardRule oldRule, WildcardRule newRule)
+        public void UpdateRule(
+            WildcardRule oldRule,
+            WildcardRule newRule)
         {
+            ArgumentNullException.ThrowIfNull(oldRule);
+            ArgumentNullException.ThrowIfNull(newRule);
+
             _lock.EnterWriteLock();
             try
             {
-                var ruleToRemove = _rules.FirstOrDefault(r =>
-                    r.FolderPath.Equals(oldRule.FolderPath, StringComparison.OrdinalIgnoreCase) &&
-                    r.ExeName.Equals(oldRule.ExeName, StringComparison.OrdinalIgnoreCase) &&
-                    r.Action.Equals(oldRule.Action, StringComparison.OrdinalIgnoreCase) &&
-                    r.Protocol == oldRule.Protocol &&
-                    r.LocalPorts.Equals(oldRule.LocalPorts, StringComparison.OrdinalIgnoreCase) &&
-                    r.RemotePorts.Equals(oldRule.RemotePorts, StringComparison.OrdinalIgnoreCase) &&
-                    r.RemoteAddresses.Equals(oldRule.RemoteAddresses, StringComparison.OrdinalIgnoreCase));
+                WildcardRule? storedRule =
+                    _rules.FirstOrDefault(rule =>
+                        RulesEqual(rule, oldRule));
 
-                if (ruleToRemove != null)
+                if (storedRule == null)
                 {
-                    _rules.Remove(ruleToRemove);
-                    _regexCache.Remove(ruleToRemove);
+                    return;
                 }
 
-                if (!_rules.Any(r => r.FolderPath.Equals(newRule.FolderPath, StringComparison.OrdinalIgnoreCase) &&
-                                     r.ExeName.Equals(newRule.ExeName, StringComparison.OrdinalIgnoreCase)))
+                if (_rules.Any(rule =>
+                        !ReferenceEquals(rule, storedRule) &&
+                        RulesEqual(rule, newRule)))
                 {
-                    _rules.Add(newRule);
-                    UpdateCacheForRule(newRule);
+                    return;
                 }
+
+                int index = _rules.IndexOf(storedRule);
+
+                _regexCache.Remove(storedRule);
+                _rules[index] = newRule;
+                UpdateCacheForRule(newRule);
                 SaveRules();
             }
             finally
@@ -93,24 +100,23 @@ namespace MinimalFirewall
 
         public void RemoveRule(WildcardRule rule)
         {
+            ArgumentNullException.ThrowIfNull(rule);
+
             _lock.EnterWriteLock();
             try
             {
-                var ruleToRemove = _rules.FirstOrDefault(r =>
-                    r.FolderPath.Equals(rule.FolderPath, StringComparison.OrdinalIgnoreCase) &&
-                    r.ExeName.Equals(rule.ExeName, StringComparison.OrdinalIgnoreCase) &&
-                    r.Action.Equals(rule.Action, StringComparison.OrdinalIgnoreCase) &&
-                    r.Protocol == rule.Protocol &&
-                    r.LocalPorts.Equals(rule.LocalPorts, StringComparison.OrdinalIgnoreCase) &&
-                    r.RemotePorts.Equals(rule.RemotePorts, StringComparison.OrdinalIgnoreCase) &&
-                    r.RemoteAddresses.Equals(rule.RemoteAddresses, StringComparison.OrdinalIgnoreCase));
+                WildcardRule? storedRule =
+                    _rules.FirstOrDefault(existing =>
+                        RulesEqual(existing, rule));
 
-                if (ruleToRemove != null)
+                if (storedRule == null)
                 {
-                    _rules.Remove(ruleToRemove);
-                    _regexCache.Remove(ruleToRemove); // Remove from cache
-                    SaveRules();
+                    return;
                 }
+
+                _rules.Remove(storedRule);
+                _regexCache.Remove(storedRule);
+                SaveRules();
             }
             finally
             {
@@ -275,6 +281,36 @@ namespace MinimalFirewall
             }
 
             return folder;
+        }
+
+        private static bool RulesEqual(
+            WildcardRule left,
+            WildcardRule right)
+        {
+            static bool Equal(string? a, string? b) =>
+                string.Equals(
+                    a?.Trim(),
+                    b?.Trim(),
+                    StringComparison.OrdinalIgnoreCase);
+
+            return
+                Equal(
+                    PathResolver.NormalizePath(left.FolderPath)
+                        .TrimEnd('\\', '/'),
+                    PathResolver.NormalizePath(right.FolderPath)
+                        .TrimEnd('\\', '/')) &&
+                Equal(
+                    string.IsNullOrWhiteSpace(left.ExeName)
+                        ? "*"
+                        : left.ExeName,
+                    string.IsNullOrWhiteSpace(right.ExeName)
+                        ? "*"
+                        : right.ExeName) &&
+                Equal(left.Action, right.Action) &&
+                left.Protocol == right.Protocol &&
+                Equal(left.LocalPorts, right.LocalPorts) &&
+                Equal(left.RemotePorts, right.RemotePorts) &&
+                Equal(left.RemoteAddresses, right.RemoteAddresses);
         }
 
         // A folder prefix only matches on a separator boundary: "C:\Tools" must not match "C:\ToolsEvil\x.exe".

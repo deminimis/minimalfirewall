@@ -344,7 +344,14 @@ namespace MinimalFirewall
 
                 if (CheckWildcardMatch(appPath, serviceName))
                 {
-                    _logAction($"[EventListener] Suppressed popup: Wildcard rule matches for {appPath}");
+                    SnoozeNotificationsForApp(
+                        appPath,
+                        TimeSpan.FromSeconds(10));
+
+                    _logAction(
+                        $"[EventListener] Suppressed popup: " +
+                        $"Wildcard rule matches for {appPath}");
+
                     ClearPendingNotification(appPath, direction);
                     return;
                 }

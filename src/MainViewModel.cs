@@ -956,24 +956,38 @@ namespace MinimalFirewall
             DashboardActionProcessed?.Invoke(pending);
         }
 
-        public void CreateWildcardRule(PendingConnectionViewModel pending, WildcardRule newRule)
+        public void CreateWildcardRule(
+            PendingConnectionViewModel pending,
+            WildcardRule newRule)
         {
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            _eventListenerService.SnoozeNotificationsForApp(
+                pending.AppPath,
+                TimeSpan.FromSeconds(10));
 
-            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, newRule));
+            _eventListenerService.ClearPendingNotification(
+                pending.AppPath,
+                pending.Direction);
 
-            string decision = newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow";
-            var allowPayload = new ProcessPendingConnectionPayload
+            _backgroundTaskService.EnqueueTask(
+                new FirewallTask(
+                    FirewallTaskType.AddWildcardRule,
+                    newRule,
+                    "Saving wildcard definition..."));
+
+            if (newRule.Action.StartsWith(
+                    "Allow",
+                    StringComparison.OrdinalIgnoreCase))
             {
-                PendingConnection = pending,
-                Decision = decision,
-                Duration = default,
-                TrustPublisher = false
-            };
-            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, allowPayload));
+                _actionsService.ApplyWildcardMatch(
+                    pending.AppPath,
+                    pending.ServiceName,
+                    newRule);
+
+                _dataService.InvalidateRuleCache();
+            }
 
             PendingConnections.Remove(pending);
+            DashboardActionProcessed?.Invoke(pending);
         }
 
         private HashSet<RuleType> GetCurrentRuleTypeFilters()
