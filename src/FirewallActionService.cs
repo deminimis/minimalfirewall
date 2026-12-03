@@ -40,6 +40,8 @@ namespace MinimalFirewall
         private static readonly Type? FwPolicyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
         private const string CryptoRuleName = "Minimal Firewall System - Certificate Checks";
         private const string DhcpRuleName = "Minimal Firewall System - DHCP Client";
+        private const string BlockAllOutboundRuleName = "Minimal Firewall System - Block All Outbound";
+        private const string BlockAllInboundRuleName = "Minimal Firewall System - Block All Inbound";
         private const string TemporaryRulePrefix = "MFW - Temp Allow - ";
         private const string TemporaryAllowAllRulePrefix = TemporaryRulePrefix + "All Outbound - ";
 
@@ -456,7 +458,7 @@ namespace MinimalFirewall
                         $"{appPath}: {directionText} replaced with {action}.");
                 }
 
-        public void ApplyApplicationRuleChange(List<string> appPaths, string action, string? wildcardSourcePath = null, string? autoAllowedPublisher = null)
+        public void ApplyApplicationRuleChange(List<string> appPaths, string action, string? wildcardSourcePath = null, string? autoAllowedPublisher = null, string remoteAddresses = "*")
         {
             if (appPaths == null) return;
 
@@ -511,7 +513,7 @@ namespace MinimalFirewall
                     {
                         description = "";
                     }
-                    CreateApplicationRule(baseName, appPath, dir, act, ProtocolTypes.Any.Value, description);
+                    CreateApplicationRule(baseName, appPath, dir, act, ProtocolTypes.Any.Value, description, remoteAddresses);
                 }
 
                 ApplyRuleAction(appName, action, createRule);
@@ -536,7 +538,7 @@ namespace MinimalFirewall
             }
         }
 
-        public void ApplyServiceRuleChange(string serviceName, string action, string? appPath = null)
+        public void ApplyServiceRuleChange(string serviceName, string action, string? appPath = null, string remoteAddresses = "*")
         {
             if (string.IsNullOrEmpty(serviceName))
             {
@@ -561,7 +563,7 @@ namespace MinimalFirewall
             ProcessTcpAndUdpRules(parsedDirection, (dir, proto, suffix) =>
             {
                 string dirStr = dir == Directions.Incoming ? "In" : "Out";
-                CreateServiceRule($"{serviceName} - {dirStr}{suffix}", serviceName, dir, parsedAction, proto, appPath);
+                CreateServiceRule($"{serviceName} - {dirStr}{suffix}", serviceName, dir, parsedAction, proto, appPath, remoteAddresses);
             });
 
             activityLogger.LogChange("Service Rule Changed", action + " for " + serviceName);
@@ -699,7 +701,8 @@ namespace MinimalFirewall
 
 
         // Consolidated helper for System Rules (Crypto/DHCP)
-        private void ManageSystemRule(string ruleName, string description, string applicationName, string serviceName, int protocol, string remotePorts, string localPorts, bool enable)
+        private void ManageSystemRule(string ruleName, string description, string applicationName, string serviceName, int protocol, string remotePorts, string localPorts, bool enable,
+            NET_FW_RULE_DIRECTION_ direction = NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT, NET_FW_ACTION_ action = NET_FW_ACTION_.NET_FW_ACTION_ALLOW)
         {
             INetFwRule2? rule = null;
             try
@@ -718,8 +721,8 @@ namespace MinimalFirewall
 
                         newRule.Name = ruleName;
                         newRule.Description = description;
-                        newRule.Direction = NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT;
-                        newRule.Action = NET_FW_ACTION_.NET_FW_ACTION_ALLOW;
+                        newRule.Direction = direction;
+                        newRule.Action = action;
                         newRule.Grouping = MFWConstants.MainRuleGroup;
                         newRule.Enabled = true;
                         newRule.InterfaceTypes = "All"; 
@@ -771,6 +774,135 @@ namespace MinimalFirewall
                 }
             }
         }
+
+        // Block rules take precedence over allow rules in Windows Firewall, so two
+        // program-less block rules cut all traffic without touching the user's rules.
+        private static bool IsExpectedBlockAllRule(
+            string ruleName,
+            NET_FW_RULE_DIRECTION_ expectedDirection)
+        {
+            INetFwRule2? rule = null;
+
+            try
+            {
+                rule = FirewallRuleService.GetRuleByName(ruleName);
+
+                return rule != null &&
+                       rule.Enabled &&
+                       rule.Direction == expectedDirection &&
+                       rule.Action == NET_FW_ACTION_.NET_FW_ACTION_BLOCK &&
+                       rule.Protocol == ProtocolTypes.Any.Value &&
+                       string.IsNullOrWhiteSpace(rule.ApplicationName) &&
+                       string.IsNullOrWhiteSpace(rule.serviceName);
+            }
+            catch (COMException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (rule != null)
+                {
+                    Marshal.ReleaseComObject(rule);
+                }
+            }
+        }
+
+        public bool IsBlockAllTrafficEnabled()
+        {
+            return
+                IsExpectedBlockAllRule(
+                    BlockAllOutboundRuleName,
+                    NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT) &&
+                IsExpectedBlockAllRule(
+                    BlockAllInboundRuleName,
+                    NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN);
+        }
+
+        public void SetBlockAllTraffic(bool enable)
+        {
+            const string description =
+                "Blocks all network traffic, including allowed programs, until " +
+                "turned off from the Minimal Firewall tray menu.";
+
+            ManageSystemRule(
+                BlockAllOutboundRuleName,
+                description,
+                "",
+                "",
+                ProtocolTypes.Any.Value,
+                "*",
+                "*",
+                enable,
+                NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT,
+                NET_FW_ACTION_.NET_FW_ACTION_BLOCK);
+
+            ManageSystemRule(
+                BlockAllInboundRuleName,
+                description,
+                "",
+                "",
+                ProtocolTypes.Any.Value,
+                "*",
+                "*",
+                enable,
+                NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN,
+                NET_FW_ACTION_.NET_FW_ACTION_BLOCK);
+
+            if (IsBlockAllTrafficEnabled() != enable)
+            {
+                if (enable)
+                {
+                    // Do not leave a partial block-all configuration behind 
+                    ManageSystemRule(
+                        BlockAllOutboundRuleName,
+                        description,
+                        "",
+                        "",
+                        ProtocolTypes.Any.Value,
+                        "*",
+                        "*",
+                        false);
+
+                    ManageSystemRule(
+                        BlockAllInboundRuleName,
+                        description,
+                        "",
+                        "",
+                        ProtocolTypes.Any.Value,
+                        "*",
+                        "*",
+                        false);
+                }
+
+                SafeShowMessageBox(
+                    enable
+                        ? "Block All Traffic could not be fully enabled. Any partially " +
+                          "created Block All rules were removed.\nCheck debug_log.txt " +
+                          "for details."
+                        : "Block All Traffic could not be fully disabled. One of its " +
+                          "rules may still exist.\nCheck debug_log.txt for details.",
+                    "Block All Traffic",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+
+                return;
+            }
+
+            activityLogger.LogChange(
+                "Block All Traffic",
+                enable ? "Enabled" : "Disabled");
+        }
+
+        private static bool IsBlockAllRuleName(string name) =>
+            string.Equals(
+                name,
+                BlockAllOutboundRuleName,
+                StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(
+                name,
+                BlockAllInboundRuleName,
+                StringComparison.OrdinalIgnoreCase);
 
         private void ManageCryptoServiceRule(bool enable)
         {
@@ -1137,6 +1269,8 @@ namespace MinimalFirewall
             activityLogger.LogDebug($"Processing Pending Connection for '{pending.AppPath}'. Decision: {decision}, Duration: {duration}, Trust Publisher: {trustPublisher}");
             var shortSnoozeDuration = TimeSpan.FromSeconds(10);
             var longSnoozeDuration = TimeSpan.FromMinutes(2);
+            // Never widen a local-network-only decision by trusting the publisher.
+            trustPublisher &= decision != "AllowLocalNetwork";
             if (trustPublisher && SignatureValidationService.IsSignatureTrusted(pending.AppPath, out var publisherName) && !string.IsNullOrEmpty(publisherName))
             {
                 _whitelistService.Add(publisherName);
@@ -1151,20 +1285,23 @@ namespace MinimalFirewall
             switch (decision)
             {
                 case "Allow":
+                case "AllowLocalNetwork":
                 case "Block":
                     eventListenerService.SnoozeNotificationsForApp(pending.AppPath, shortSnoozeDuration);
-                    string action = (decision == "Allow" ? "Allow" : "Block") + " (" + pending.Direction + ")";
+                    string action = (decision == "Block" ? "Block" : "Allow") + " (" + pending.Direction + ")";
+                    // LocalSubnet is a Windows Firewall keyword for the addresses of the connected subnets.
+                    string remoteAddresses = decision == "AllowLocalNetwork" ? "LocalSubnet" : "*";
                     if (!string.IsNullOrEmpty(pending.ServiceName))
                     {
                         var serviceNames = pending.ServiceName.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries);
                         foreach (var serviceName in serviceNames)
                         {
-                            ApplyServiceRuleChange(serviceName, action, pending.AppPath);
+                            ApplyServiceRuleChange(serviceName, action, pending.AppPath, remoteAddresses);
                         }
                     }
                     else if (!string.IsNullOrEmpty(pending.AppPath))
                     {
-                        ApplyApplicationRuleChange([pending.AppPath], action);
+                        ApplyApplicationRuleChange([pending.AppPath], action, remoteAddresses: remoteAddresses);
                     }
                     break;
                 case "TemporaryAllow":
@@ -1778,7 +1915,7 @@ namespace MinimalFirewall
             }
         }
 
-        private void BuildAndCreateRule(string name, string description, string grouping, Directions direction, Actions action, int protocol, string appPath, string serviceName, RuleType ruleType)
+        private void BuildAndCreateRule(string name, string description, string grouping, Directions direction, Actions action, int protocol, string appPath, string serviceName, RuleType ruleType, string remoteAddresses = "*")
         {
             // MFW prefix to protect against OS overwrites
             string safeName = (name ?? string.Empty).StartsWith("MFW - ", StringComparison.OrdinalIgnoreCase) ?
@@ -1798,7 +1935,7 @@ namespace MinimalFirewall
                 LocalPorts = "*",
                 RemotePorts = "*",
                 LocalAddresses = "*",
-                RemoteAddresses = "*",
+                RemoteAddresses = remoteAddresses,
                 Profiles = "All",
                 Type = ruleType,
                 InterfaceTypes = "All",
@@ -1808,18 +1945,18 @@ namespace MinimalFirewall
             CreateSingleAdvancedRule(vm, "All", "");
         }
 
-        private void CreateApplicationRule(string name, string appPath, Directions direction, Actions action, int protocol, string description)
+        private void CreateApplicationRule(string name, string appPath, Directions direction, Actions action, int protocol, string description, string remoteAddresses = "*")
         {
             activityLogger.LogDebug($"Creating Application Rule: '{name}' for '{appPath}'");
             string grouping = (!string.IsNullOrEmpty(description) && description.StartsWith(MFWConstants.WildcardDescriptionPrefix, StringComparison.OrdinalIgnoreCase))
                 ? MFWConstants.WildcardRuleGroup : MFWConstants.MainRuleGroup;
-            BuildAndCreateRule(name, description, grouping, direction, action, protocol, appPath, "", RuleType.Program);
+            BuildAndCreateRule(name, description, grouping, direction, action, protocol, appPath, "", RuleType.Program, remoteAddresses);
         }
 
-        private void CreateServiceRule(string name, string serviceName, Directions direction, Actions action, int protocol, string? appPath = null)
+        private void CreateServiceRule(string name, string serviceName, Directions direction, Actions action, int protocol, string? appPath = null, string remoteAddresses = "*")
         {
             activityLogger.LogDebug($"Creating Service Rule: '{name}' for service '{serviceName}' with AppPath: '{appPath ?? "null"}'");
-            BuildAndCreateRule(name, "", MFWConstants.MainRuleGroup, direction, action, protocol, appPath!, serviceName, RuleType.Service);
+            BuildAndCreateRule(name, "", MFWConstants.MainRuleGroup, direction, action, protocol, appPath!, serviceName, RuleType.Service, remoteAddresses);
         }
 
         private void CreateUwpRule(string name, string packageFamilyName, Directions direction, Actions action, int protocol)
@@ -2078,7 +2215,7 @@ namespace MinimalFirewall
                 {
                     _ = (r?.ApplicationName = PathResolver.ConvertToEnvironmentPath(r.ApplicationName));
                     return r;
-                }).Where(r => r != null && !r.Name.StartsWith(TemporaryRulePrefix, StringComparison.OrdinalIgnoreCase)).ToList();
+                }).Where(r => r != null && !IsBlockAllRuleName(r.Name) && !r.Name.StartsWith(TemporaryRulePrefix, StringComparison.OrdinalIgnoreCase)).ToList();
             var wildcardRules = _wildcardRuleService.GetRules()
                 .Select(r =>
                 {

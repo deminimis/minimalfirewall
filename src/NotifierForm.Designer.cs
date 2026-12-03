@@ -79,16 +79,46 @@ namespace MinimalFirewall
                 button.Margin = new Padding(0, 8, 8, 0);
             }
 
-            _notificationLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, Padding = new Padding(16) };
+            _notificationLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                Padding = new Padding(16)
+            };
             _notificationLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            Control[] rows = [infoLabel, appNameLabel, subtitleLabel, detailsPanel,
-                Flow(searchOnlineButton, copyDetailsButton, createWildcardButton), trustPublisherCheckBox,
-                Flow(allowButton, tempAllowButton, blockButton, ignoreButton)];
+
+            trayHintLabel = new DarkModeForms.ThemedLabel
+            {
+                Name = "trayHintLabel",
+                AutoSize = true,
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 10, 0, 0),
+                Visible = false
+            };
+
+            Control[] rows =
+            [
+                infoLabel,
+                appNameLabel,
+                subtitleLabel,
+                detailsPanel,
+                Flow(searchOnlineButton, copyDetailsButton, createWildcardButton),
+                trustPublisherCheckBox,
+                Flow(allowButton, tempAllowButton, blockButton, ignoreButton),
+                trayHintLabel
+            ];
+
             _notificationLayout.RowCount = rows.Length;
+
             for (int i = 0; i < rows.Length; i++)
             {
-                _notificationLayout.RowStyles.Add(rows[i] == detailsPanel ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
-                // Explicit row: auto-placement skips hidden controls and would shift rows onto the wrong style.
+                _notificationLayout.RowStyles.Add(
+                    rows[i] == detailsPanel
+                        ? new RowStyle(SizeType.Percent, 100)
+                        : new RowStyle(SizeType.AutoSize));
+
+                // Explicit row placement prevents hidden controls from shifting later rows
+                // onto the wrong RowStyle.
                 _notificationLayout.Controls.Add(rows[i], 0, i);
             }
             _notificationLayout.Layout += (_, _) =>
@@ -105,11 +135,12 @@ namespace MinimalFirewall
             MinimizeBox = false;
             Name = "NotifierForm";
             StartPosition = FormStartPosition.CenterScreen;
-            Text = "Connection Blocked";
+            Text = AppTitlePrefix + "Connection Blocked";
         }
 
         #endregion
 
         private ToolTip toolTip1;
+        private DarkModeForms.ThemedLabel trayHintLabel;
     }
 }

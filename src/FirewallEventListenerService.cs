@@ -19,10 +19,11 @@ namespace MinimalFirewall
         private const string SecurityLogName = "Security";
         private const string WfpAuditSubcategoryGuid = "{0CCE9226-69AE-11D9-BED3-505054503030}";
 
-        // WFP Raw Direction Codes (Culture Invariant)
-        // 0 is always Inbound, 1 is always Outbound, regardless of Windows Language.
-        private const int FwpDirectionInbound = 0;
-        private const int FwpDirectionOutbound = 1;
+        // WFP_DIRECTION values are culture-invariant:
+        // 0 = outbound, 1 = inbound.
+        private const int FwpDirectionOutbound = 0;
+        private const int FwpDirectionInbound = 1;
+
 
         private const string DirectionInboundCode = "%%14592";
         private const string DirectionOutboundCode = "%%14593";
@@ -155,36 +156,102 @@ namespace MinimalFirewall
 
             try
             {
+                // Parse official Event 5157 fields.
                 string rawAppPath = GetValueFromXml(xmlContent, "Application");
-                string layerId = GetValueFromXml(xmlContent, "LayerRTID");
-
-                // Direction extraction using LayerId (bypasses OS language localization issues)
-                if (layerId == "48" || layerId == "50")
-                {
-                    direction = DirectionOutbound;
-                }
-                else if (layerId == "44" || layerId == "46")
-                {
-                    direction = DirectionInbound;
-                }
-                else if (rawDirectionCode.HasValue)
-                {
-                    direction = ParseDirectionFromCode(rawDirectionCode.Value);
-                }
-                else
-                {
-                    direction = ParseDirection(GetValueFromXml(xmlContent, "Direction"));
-                }
-
                 string sourceAddress = GetValueFromXml(xmlContent, "SourceAddress");
                 string sourcePort = GetValueFromXml(xmlContent, "SourcePort");
                 string destAddress = GetValueFromXml(xmlContent, "DestAddress");
                 string destPort = GetValueFromXml(xmlContent, "DestPort");
+                string filterRtid = GetValueFromXml(xmlContent, "FilterRTID");
+                string layerRtid = GetValueFromXml(xmlContent, "LayerRTID");
+                string layerId = GetValueFromXml(xmlContent, "LayerId");
 
-                string remoteAddress = direction == DirectionInbound ? sourceAddress : destAddress;
-                string remotePort = direction == DirectionInbound ? sourcePort : destPort;
+                // Older field names are retained as fallbacks.
+                string legacyLocalAddress = GetValueFromXml(xmlContent, "LocalAddress");
+                string legacyLocalPort = GetValueFromXml(xmlContent, "LocalPort");
+                string legacyRemoteAddress = GetValueFromXml(xmlContent, "RemoteAddress");
+                string legacyRemotePort = GetValueFromXml(xmlContent, "RemotePort");
+
+                if (string.IsNullOrEmpty(filterRtid))
+                {
+                    filterRtid = GetValueFromXml(xmlContent, "FilterId");
+                }
+
+                string primaryLayerId = !string.IsNullOrEmpty(layerRtid)
+                    ? layerRtid
+                    : layerId;
+
+                // Prefer the event's explicit Direction field.
+                direction = ParseDirection(
+                    GetValueFromXml(xmlContent, "Direction"));
+
+                // Fall back to the culture-invariant FWP_DIRECTION value.
+                if (direction is not (DirectionInbound or DirectionOutbound) &&
+                    rawDirectionCode.HasValue)
+                {
+                    direction = ParseDirectionFromCode(rawDirectionCode.Value);
+                }
+
+                // Final fallback for events where Direction could not be read.
+                if (direction is not (DirectionInbound or DirectionOutbound))
+                {
+                    direction = primaryLayerId switch
+                    {
+                        "44" or "46" => DirectionInbound,
+                        "48" or "50" => DirectionOutbound,
+                        _ => "Unknown"
+                    };
+                }
+
+                if (direction is not (DirectionInbound or DirectionOutbound))
+                {
+                    _logAction(
+                        $"[EventListener] Suppressed malformed 5157 event: " +
+                        $"direction could not be determined. Layer='{primaryLayerId}', " +
+                        $"rawDirection='{rawDirectionCode?.ToString() ?? "(none)"}'.");
+                    return;
+                }
+
+                // For outbound events, Source is local and Destination is remote.
+                // For inbound events, Source is remote and Destination is local.
+                string localAddress;
+                string localPort;
+                string remoteAddress;
+                string remotePort;
+
+                if (direction == DirectionInbound)
+                {
+                    localAddress = FirstEventValue(
+                        destAddress,
+                        legacyLocalAddress);
+                    localPort = FirstEventValue(
+                        destPort,
+                        legacyLocalPort);
+                    remoteAddress = FirstEventValue(
+                        sourceAddress,
+                        legacyRemoteAddress);
+                    remotePort = FirstEventValue(
+                        sourcePort,
+                        legacyRemotePort);
+                }
+                else
+                {
+                    localAddress = FirstEventValue(
+                        sourceAddress,
+                        legacyLocalAddress);
+                    localPort = FirstEventValue(
+                        sourcePort,
+                        legacyLocalPort);
+                    remoteAddress = FirstEventValue(
+                        destAddress,
+                        legacyRemoteAddress);
+                    remotePort = FirstEventValue(
+                        destPort,
+                        legacyRemotePort);
+                }
+
                 string protocol = GetValueFromXml(xmlContent, "Protocol");
-                string filterId = GetValueFromXml(xmlContent, "FilterRTID");
+                string filterId = filterRtid;
                 string xmlServiceName = GetValueFromXml(xmlContent, "ServiceName");
                 string pidStr = GetValueFromXml(xmlContent, "ProcessID");
 
@@ -239,9 +306,26 @@ namespace MinimalFirewall
                     return;
                 }
 
-                firewallRulestatus existingRuleStatus = await _dataService.CheckfirewallRulestatusAsync(appPath, serviceName, direction);
+                // Create pending connection context for conservative rule matching
+                var pendingContext = new PendingConnectionViewModel
+                {
+                    ProcessId = pidStr,
+                    AppPath = appPath,
+                    Direction = direction,
+                    ServiceName = serviceName,
+                    Protocol = protocol,
+                    RemotePort = remotePort,
+                    RemoteAddress = remoteAddress,
+                    LocalPort = localPort,
+                    LocalAddress = localAddress,
+                    FilterId = filterId,
+                    LayerId = primaryLayerId
+                };
+
+                firewallRulestatus existingRuleStatus = await _dataService.CheckfirewallRulestatusAsync(pendingContext);
                 if (existingRuleStatus == firewallRulestatus.MfwBlock)
                 {
+                    _logAction($"[EventListener] Suppressed popup: Existing MFW block rule matches for {appPath}");
                     ClearPendingNotification(appPath, direction);
                     return;
                 }
@@ -253,18 +337,21 @@ namespace MinimalFirewall
                         _dataService.InvalidateRuleCache();
                         SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
                     }
+                    _logAction($"[EventListener] Suppressed popup: Existing MFW allow rule matches for {appPath}");
                     ClearPendingNotification(appPath, direction);
                     return;
                 }
 
                 if (CheckWildcardMatch(appPath, serviceName))
                 {
+                    _logAction($"[EventListener] Suppressed popup: Wildcard rule matches for {appPath}");
                     ClearPendingNotification(appPath, direction);
                     return;
                 }
 
                 if (await CheckAutoAllowTrustedAsync(appPath, direction))
                 {
+                    _logAction($"[EventListener] Suppressed popup: Auto-allowed trusted publisher for {appPath}");
                     ClearPendingNotification(appPath, direction);
                     return;
                 }
@@ -283,24 +370,13 @@ namespace MinimalFirewall
                     owner = procDetails.ProcessOwner;
                 }
 
-                var pendingVm = new PendingConnectionViewModel
-                {
-                    ProcessId = pidStr,
-                    CommandLine = commandLine,
-                    ParentProcessId = parentPid,
-                    ParentProcessName = parentName,
-                    ProcessOwner = owner,
-                    AppPath = appPath,
-                    Direction = direction,
-                    ServiceName = serviceName,
-                    Protocol = protocol,
-                    RemotePort = remotePort,
-                    RemoteAddress = remoteAddress,
-                    FilterId = filterId,
-                    LayerId = layerId
-                };
+                pendingContext.CommandLine = commandLine;
+                pendingContext.ParentProcessId = parentPid;
+                pendingContext.ParentProcessName = parentName;
+                pendingContext.ProcessOwner = owner;
 
-                PendingConnectionDetected?.Invoke(pendingVm);
+                _logAction($"[EventListener] Showing popup/dashboard for blocked connection: {appPath} ({direction}) to {remoteAddress}:{remotePort}");
+                PendingConnectionDetected?.Invoke(pendingContext);
             }
             catch (Exception ex)
             {
@@ -312,6 +388,15 @@ namespace MinimalFirewall
             }
         }
 
+        private static string FirstEventValue(
+            string primary,
+            string fallback)
+        {
+            return string.IsNullOrWhiteSpace(primary) ||
+                   primary is "-" or "N/A"
+                ? fallback
+                : primary;
+        }
 
         private string ResolveAppPath(string rawPath)
         {
@@ -511,32 +596,31 @@ namespace MinimalFirewall
             return false;
         }
 
-        private bool IsNetworkNoise(string remoteIp)
+        private static bool IsNetworkNoise(string remoteIp)
         {
-            if (string.IsNullOrEmpty(remoteIp))
+            if (!IPAddress.TryParse(
+                    remoteIp,
+                    out IPAddress? address))
             {
                 return false;
             }
 
-            // Filter out Broadcasts 
-            if (remoteIp == "255.255.255.255")
+            if (address.Equals(IPAddress.Broadcast))
             {
                 return true;
             }
 
-            // Filter out Multicasts
-            if (remoteIp.StartsWith("224.") || remoteIp.StartsWith("239."))
+            byte[] bytes = address.GetAddressBytes();
+
+            if (address.AddressFamily ==
+                    System.Net.Sockets.AddressFamily.InterNetwork)
             {
-                return true;
+                return bytes[0] is >= 224 and <= 239;
             }
 
-            // Filter out IPv6 Multicasts 
-            if (remoteIp.StartsWith("ff", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return false;
+            return address.AddressFamily ==
+                       System.Net.Sockets.AddressFamily.InterNetworkV6 &&
+                   bytes[0] == 0xFF;
         }
 
         private void EnsureWfpAuditingEnabled()
@@ -583,16 +667,7 @@ namespace MinimalFirewall
             }
         }
 
-        public void ClearPendingNotification(string appPath, string direction, string remoteAddress, string remotePort, string protocol)
-        {
-            if (string.IsNullOrEmpty(appPath) || string.IsNullOrEmpty(direction))
-            {
-                return;
-            }
-
-            string key = $"{appPath}|{direction}|{remoteAddress}|{remotePort}|{protocol}";
-            _pendingNotifications.TryRemove(key, out _);
-        }
+        
 
         public void ClearPendingNotification(string appPath, string direction)
         {

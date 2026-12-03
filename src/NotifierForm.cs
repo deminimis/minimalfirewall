@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -15,7 +16,7 @@ namespace MinimalFirewall
     public partial class NotifierForm : Form
     {
         // Enums and Properties
-        public enum NotifierResult { Ignore, Allow, Block, TemporaryAllow, CreateWildcard }
+        public enum NotifierResult { Ignore, Allow, Block, TemporaryAllow, CreateWildcard, AllowLocalNetwork }
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public NotifierResult Result { get; set; } = NotifierResult.Ignore;
@@ -24,6 +25,9 @@ namespace MinimalFirewall
         public TimeSpan TemporaryDuration { get; private set; }
         public bool TrustPublisher { get; private set; } = false;
 
+        // Every alert carries the app name and icon so users can tell it apart from a look-alike window.
+        private const string AppTitlePrefix = "Minimal Firewall - ";
+        private static readonly Icon? AppIcon = LoadAppIcon();
         private ContextMenuStrip? _ignoreMenu;
 
 
@@ -33,6 +37,30 @@ namespace MinimalFirewall
         private bool _grewToDetails;
         private bool _isDarkMode;
         private System.Windows.Forms.Timer? _allowDelayTimer;
+
+        private static Icon? LoadAppIcon()
+        {
+            try
+            {
+                using var stream = Assembly.GetExecutingAssembly()
+                    .GetManifestResourceStream("MinimalFirewall.logo.ico");
+                return stream == null ? null : new Icon(stream);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[WARN] Failed to load the alert icon: {ex.Message}");
+                return null;
+            }
+        }
+
+        private void ApplyAppIdentity()
+        {
+            ShowIcon = AppIcon != null;
+            if (AppIcon != null)
+            {
+                Icon = AppIcon;
+            }
+        }
 
         private void ApplyThemeStyles(bool isDarkMode)
         {
@@ -67,6 +95,7 @@ namespace MinimalFirewall
         public NotifierForm(FirewallRuleChange rule, bool isDarkMode)
         {
             InitializeComponent();
+            ApplyAppIdentity();
             RuleChange = rule;
 
             
@@ -74,7 +103,7 @@ namespace MinimalFirewall
 
             string appName = string.IsNullOrEmpty(rule.ApplicationName) ? rule.Name : Path.GetFileName(rule.ApplicationName);
             appNameLabel.Text = appName;
-            Text = "New Firewall Rule Detected";
+            Text = AppTitlePrefix + "New Firewall Rule Detected";
             string actionText = rule.Rule.Status.Equals("Allow", StringComparison.OrdinalIgnoreCase) ? "allow" : "block";
             infoLabel.Text = $"An application just created a firewall rule to {actionText} traffic:";
             ShowDetails(string.IsNullOrEmpty(rule.ApplicationName) ? [("Rule name", rule.Name)] : [("Path", rule.ApplicationName)]);
@@ -90,12 +119,16 @@ namespace MinimalFirewall
         public NotifierForm(PendingConnectionViewModel pending, bool isDarkMode)
         {
             InitializeComponent();
+            ApplyAppIdentity();
             PendingConnection = pending;
 
             ApplyThemeStyles(isDarkMode);
 
             string appName = string.IsNullOrEmpty(pending.ServiceName) ? pending.FileName : $"{pending.FileName} ({pending.ServiceName})";
-            Text = "Connection Blocked";
+            Text = AppTitlePrefix + "Connection Blocked";
+            // Connection alerts only exist in lockdown, where the tray icon blinks while one is pending.
+            trayHintLabel.Text = "Genuine alerts make the Minimal Firewall tray icon blink.";
+            trayHintLabel.Visible = true;
             infoLabel.Text = $"Blocked a {pending.Direction} connection for:";
             appNameLabel.Text = appName;
             var details = BuildConnectionDetails(pending);
@@ -115,6 +148,7 @@ namespace MinimalFirewall
             AcceptButton = ignoreButton;
 
             SetupTempAllowMenu();
+            SetupAllowMenu();
             SetupIgnoreMenu();
         }
 
@@ -400,8 +434,23 @@ namespace MinimalFirewall
 
         private void AllowButton_Click(object sender, EventArgs e)
         {
-            Result = NotifierResult.Allow;
-            TrustPublisher = trustPublisherCheckBox.Visible && trustPublisherCheckBox.Checked;
+            CloseWithAllow(NotifierResult.Allow);
+        }
+
+        // Right-click menu on Allow, so the option needs no extra space in the popup layout.
+        private void SetupAllowMenu()
+        {
+            var allowMenu = new ContextMenuStrip(components);
+            allowMenu.Items.Add("Allow Local Network Only").Click += (s, e) => CloseWithAllow(NotifierResult.AllowLocalNetwork);
+            allowButton.ContextMenuStrip = allowMenu;
+            toolTip1.SetToolTip(allowButton, "Right-click to allow the local network only");
+        }
+
+        private void CloseWithAllow(NotifierResult result)
+        {
+            Result = result;
+            // Trusting the publisher allows its apps everywhere, which would defeat a local-network-only rule.
+            TrustPublisher = result == NotifierResult.Allow && trustPublisherCheckBox.Visible && trustPublisherCheckBox.Checked;
             DialogResult = DialogResult.OK;
             Close();
         }

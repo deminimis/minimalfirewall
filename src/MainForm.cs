@@ -52,6 +52,7 @@ namespace MinimalFirewall
         private Image? _unlockedWhiteIcon;
         private Image? _refreshWhiteIcon;
         private ToolStripMenuItem? lockdownTrayMenuItem;
+        private ToolStripMenuItem? blockAllTrayMenuItem;
         private ToolStripMenuItem? allowAllOutboundTrayMenuItem;
         private Icon? _defaultTrayIcon;
         private Icon? _unlockedTrayIcon;
@@ -119,6 +120,8 @@ namespace MinimalFirewall
             rulesControl1.DataRefreshRequested += async () => await ForceDataRefreshAsync(false, false);
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += SystemEvents_UserPreferenceChanged;
             SetupTrayIcon();
+            // The tray item and tooltip only exist now; reflect a Block All left on by a previous session.
+            UpdateBlockAllTrayState();
 
             lockdownButton.BringToFront();
             rescanButton.BringToFront();
@@ -640,24 +643,36 @@ namespace MinimalFirewall
         {
             SafeInvoke(() =>
             {
-                bool alreadyInPopupQueue = _popupQueue.Any(p =>
-                    string.Equals(p.AppPath, pending?.AppPath, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(p.Direction, pending?.Direction, StringComparison.OrdinalIgnoreCase));
-
-                if (alreadyInPopupQueue)
+                if (!_appSettings.IsPopupsEnabled)
                 {
-                    _activityLogger.LogDebug($"Ignoring duplicate pending connection for {pending?.AppPath} (in popup queue)");
                     return;
                 }
 
-                if (_appSettings.IsPopupsEnabled)
+                lock (_popupLock)
                 {
-                    lock (_popupLock)
+                    bool alreadyQueued = _popupQueue.Any(p =>
+                        string.Equals(
+                            p.AppPath,
+                            pending.AppPath,
+                            StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(
+                            p.Direction,
+                            pending.Direction,
+                            StringComparison.OrdinalIgnoreCase));
+
+                    if (alreadyQueued)
                     {
-                        _popupQueue.Enqueue(pending!);
+                        _activityLogger.LogDebug(
+                            $"Ignoring duplicate pending connection for " +
+                            $"{pending.AppPath} (in popup queue).");
+
+                        return;
                     }
-                    BeginInvoke(new Action(ProcessNextPopup));
+
+                    _popupQueue.Enqueue(pending);
                 }
+
+                BeginInvoke(new Action(ProcessNextPopup));
             });
         }
 
@@ -927,6 +942,8 @@ namespace MinimalFirewall
 
             var contextMenu = new ContextMenuStrip();
             contextMenu.Items.Add(lockdownTrayMenuItem);
+            blockAllTrayMenuItem = new ToolStripMenuItem("Block All Traffic", null, BlockAllTrayMenuItem_Click);
+            contextMenu.Items.Add(blockAllTrayMenuItem);
             contextMenu.Items.Add(allowAllOutboundTrayMenuItem);
             contextMenu.Items.Add(new ToolStripSeparator());
             contextMenu.Items.Add(
@@ -999,6 +1016,22 @@ namespace MinimalFirewall
                       "explicit block rules in effect."
                     : "Lockdown is already disabled.";
             }
+
+            UpdateBlockAllTrayState();
+        }
+
+        private void BlockAllTrayMenuItem_Click(object? sender, EventArgs e)
+        {
+            _actionsService.SetBlockAllTraffic(!_actionsService.IsBlockAllTrafficEnabled());
+            UpdateBlockAllTrayState();
+        }
+
+        // Reads the live rule state so the tray stays correct after a restart or an external change.
+        private void UpdateBlockAllTrayState()
+        {
+            bool active = _actionsService.IsBlockAllTrafficEnabled();
+            blockAllTrayMenuItem?.Checked = active;
+            notifyIcon?.Text = active ? "Minimal Firewall - All traffic blocked" : "Minimal Firewall";
         }
 
         private void SetupAutoRefreshTimer()
@@ -1192,6 +1225,14 @@ namespace MinimalFirewall
             _autoRefreshTimer = null;
 
             _mainViewModel.ClearRulesData();
+
+            foreach (var pending in _mainViewModel.PendingConnections.ToList())
+            {
+                _eventListenerService.ClearPendingNotification(
+                    pending.AppPath,
+                    pending.Direction);
+            }
+
             _mainViewModel.PendingConnections.Clear();
             _mainViewModel.SystemChanges.Clear();
             auditControl1.ApplySearchFilter();
