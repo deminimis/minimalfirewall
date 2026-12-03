@@ -68,6 +68,7 @@ namespace MinimalFirewall
         private bool _trayBlinkState = false;
         private const int BaseMainTabItemWidth = 44;
         private const int BaseMainTabItemHeight = 172;
+        private volatile bool _isWindowsShuttingDown;
         #endregion
 
         #region Native Methods
@@ -1132,6 +1133,7 @@ namespace MinimalFirewall
             // Do not save UI settings or re-enter Application.Exit during that query.
             if (e.CloseReason == CloseReason.WindowsShutDown)
             {
+                _isWindowsShuttingDown = true;
                 e.Cancel = false;
                 return;
             }
@@ -1582,7 +1584,7 @@ namespace MinimalFirewall
         // Called from thread-pool timers: the form may be closing or already disposed.
         private void BeginInvokeIfAlive(Action action)
         {
-            if (Disposing || IsDisposed || !IsHandleCreated)
+            if (_isWindowsShuttingDown || Disposing || IsDisposed || !IsHandleCreated)
             {
                 return;
             }
@@ -1591,7 +1593,7 @@ namespace MinimalFirewall
             {
                 BeginInvoke(new Action(() =>
                 {
-                    if (Disposing || IsDisposed || !IsHandleCreated)
+                    if (_isWindowsShuttingDown || Disposing || IsDisposed || !IsHandleCreated)
                     {
                         return;
                     }
