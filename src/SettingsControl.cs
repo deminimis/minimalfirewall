@@ -893,13 +893,16 @@ namespace MinimalFirewall
             }
         }
 
-        private void DnsRefreshNumericUpDown_ValueChanged(object sender, EventArgs e)
+        private void DnsRefreshNumericUpDown_ValueChanged(
+            object sender,
+            EventArgs e)
         {
-            if (_appSettings != null)
-            {
-                _appSettings.DnsRefreshIntervalMinutes =
-                    (int)dnsRefreshNumericUpDown.Value;
+            int value = (int)dnsRefreshNumericUpDown.Value;
 
+            if (_appSettings != null &&
+                value != _appSettings.DnsRefreshIntervalMinutes)
+            {
+                _appSettings.DnsRefreshIntervalMinutes = value;
                 _appSettings.QueueSave();
             }
         }

@@ -518,14 +518,32 @@ namespace MinimalFirewall
 
         private void SearchOnlineButton_Click(object? sender, EventArgs e)
         {
-            if (PendingConnection == null) return;
+            if (PendingConnection == null)
+            {
+                return;
+            }
+
             try
             {
-                Process.Start(new ProcessStartInfo(BuildSearchUrl(PendingConnection.AppPath, SearchEngine)) { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo(
+                    BuildSearchUrl(
+                        PendingConnection.AppPath,
+                        SearchEngine))
+                {
+                    UseShellExecute = true
+                });
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"[WARN] NotifierForm.SearchOnlineButton_Click failed: {ex.Message}");
+                Debug.WriteLine(
+                    $"[WARN] NotifierForm could not open the web search: {ex.Message}");
+
+                Messenger.MessageBox(
+                    $"Could not open the web search.\r\n\r\n{ex.Message}",
+                    "Open link",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error,
+                    pIsDarkMode: _isDarkMode);
             }
         }
 

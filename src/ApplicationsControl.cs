@@ -113,8 +113,9 @@ public sealed class ApplicationsControl : UserControl
     private BackgroundFirewallTaskService _backgroundTaskService = null!;
     private bool _updating;
     private bool _busy;
+    private bool _hashing;
 
-    
+
 
     public ApplicationsControl()
     {
@@ -327,6 +328,10 @@ public sealed class ApplicationsControl : UserControl
             "Delete one selected application rule";
         _deleteAllApplicationRules.AccessibleName =
             "Delete every firewall rule for the selected application";
+        _searchOnline.AccessibleName =
+            "Search online for information about the selected application";
+        _virusTotal.AccessibleName =
+            "Check the selected application hash on VirusTotal";
 
         _search.TextChanged += (_, _) => RefreshApplications();
         _filter.SelectedIndexChanged += (_, _) => RefreshApplications();
@@ -648,57 +653,121 @@ public sealed class ApplicationsControl : UserControl
 
     private void UpdateActions()
     {
-        bool hasApplication =
-            !_busy && SelectedApplication != null;
+        bool hasApplication = !_busy && SelectedApplication != null;
+        bool hasRule = !_busy && SelectedRule != null;
 
         _replaceOutboundAllow.Enabled = hasApplication;
         _replaceInboundBlock.Enabled = hasApplication;
         _replaceBoth.Enabled = hasApplication;
         _bothAction.Enabled = hasApplication;
-
-        _editSelectedRule.Enabled =
-        !_busy && SelectedRule != null;
-            _deleteSelectedRule.Enabled =
-                !_busy && SelectedRule != null;
-            _deleteAllApplicationRules.Enabled =
-                hasApplication;
-        _searchOnline.Enabled = SelectedApplication != null;
-        _virusTotal.Enabled = _selectedFileExists && SelectedApplication != null;
+        _editSelectedRule.Enabled = hasRule;
+        _deleteSelectedRule.Enabled = hasRule;
+        _deleteAllApplicationRules.Enabled = hasApplication;
+        _searchOnline.Enabled = hasApplication;
+        _virusTotal.Enabled =
+            hasApplication &&
+            !_hashing &&
+            _selectedFileExists;
     }
 
-    // Sends only the SHA-256 hash; VirusTotal offers an upload when the file is unknown.
+    // Sends only the SHA-256 hash; VirusTotal may offer an upload when the hash is unknown.
     private async Task CheckVirusTotalAsync()
     {
-        if (SelectedApplication is not { } entry || !_selectedFileExists) return;
-        _virusTotal.Enabled = false;
-        string hash = await SystemDiscoveryService.CalculateSHA256Async(entry.AppPath);
-        UpdateActions();
-        if (string.IsNullOrEmpty(hash))
+        if (_hashing ||
+            SelectedApplication is not { } entry ||
+            !File.Exists(entry.AppPath))
         {
-            Messenger.MessageBox("Could not calculate file hash.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
+
+        _hashing = true;
+        UpdateActions();
+
         try
         {
-            Process.Start(new ProcessStartInfo($"https://www.virustotal.com/gui/file/{hash}") { UseShellExecute = true });
+            string hash =
+                await SystemDiscoveryService.CalculateSHA256Async(
+                    entry.AppPath);
+
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(hash))
+            {
+                Messenger.MessageBox(
+                    "Could not calculate the file's SHA-256 hash.",
+                    "VirusTotal",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error,
+                    pIsDarkMode: Theme.Colors.Surface.R < 128);
+                return;
+            }
+
+            OpenWebUrl(
+                $"https://www.virustotal.com/gui/file/{hash}",
+                "VirusTotal");
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[WARN] ApplicationsControl.CheckVirusTotalAsync failed: {ex.Message}");
+            if (!IsDisposed && !Disposing)
+            {
+                Debug.WriteLine(
+                    $"[WARN] ApplicationsControl could not calculate the file hash: {ex.Message}");
+
+                Messenger.MessageBox(
+                    "Could not calculate the file's SHA-256 hash.\r\n\r\n" +
+                    ex.Message,
+                    "VirusTotal",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error,
+                    pIsDarkMode: Theme.Colors.Surface.R < 128);
+            }
+        }
+        finally
+        {
+            _hashing = false;
+
+            if (!IsDisposed && !Disposing)
+            {
+                UpdateActions();
+            }
         }
     }
 
-    // Same query as the connection popup; only sent on explicit click.
     private void SearchOnline()
     {
-        if (SelectedApplication is not { } entry) return;
+        if (SelectedApplication is { } entry)
+        {
+            OpenWebUrl(
+                NotifierForm.BuildSearchUrl(
+                    entry.AppPath,
+                    _settings.SearchEngine),
+                "the web search");
+        }
+    }
+
+    private void OpenWebUrl(string url, string description)
+    {
         try
         {
-            Process.Start(new ProcessStartInfo(NotifierForm.BuildSearchUrl(entry.AppPath, _settings.SearchEngine)) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(url)
+            {
+                UseShellExecute = true
+            });
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[WARN] ApplicationsControl.SearchOnline failed: {ex.Message}");
+            Debug.WriteLine(
+                $"[WARN] ApplicationsControl could not open {description}: {ex.Message}");
+
+            Messenger.MessageBox(
+                $"Could not open {description}.\r\n\r\n{ex.Message}",
+                "Open link",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error,
+                pIsDarkMode: Theme.Colors.Surface.R < 128);
         }
     }
 
