@@ -895,14 +895,22 @@ namespace MinimalFirewall
 
         private void DnsRefreshNumericUpDown_ValueChanged(object sender, EventArgs e)
         {
-            SaveSettingsFromUI();
-            _appSettings.QueueSave();
+            if (_appSettings != null)
+            {
+                _appSettings.DnsRefreshIntervalMinutes =
+                    (int)dnsRefreshNumericUpDown.Value;
+
+                _appSettings.QueueSave();
+            }
         }
 
         private void SearchEngineComboBox_SelectedIndexChanged(object? sender, EventArgs e)
         {
-            SaveSettingsFromUI();
-            _appSettings.QueueSave();
+            if (_appSettings != null &&
+                searchEngineComboBox.SelectedItem is string engine)
+            {
+                _appSettings.SearchEngine = engine;
+            }
         }
 
         private void Label1_Click(object sender, EventArgs e)

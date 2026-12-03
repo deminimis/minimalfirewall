@@ -532,58 +532,48 @@ namespace MinimalFirewall
             try
             {
                 var details = new System.Text.StringBuilder();
-                if (PendingConnection == null && RuleChange != null)
+
+                if (PendingConnection != null)
                 {
-                    details.AppendLine($"Type: New Rule Detected");
-                    details.AppendLine($"Rule Name: {RuleChange.Name}");
-                    details.AppendLine($"Path: {RuleChange.ApplicationName}");
-                    details.AppendLine($"Publisher: {RuleChange.Publisher}");
-                }
-                else if (PendingConnection != null)
-                {
-                    details.AppendLine($"Type: Pending Connection");
+                    details.AppendLine("Type: Pending Connection");
                     details.AppendLine($"Application: {PendingConnection.FileName}");
-                    details.AppendLine($"Path: {PendingConnection.AppPath}");
-                    details.AppendLine($"PID: {PendingConnection.ProcessId}");
-                    if (!string.IsNullOrEmpty(PendingConnection.ProcessOwner))
+                    details.AppendLine($"Direction: {PendingConnection.Direction}");
+
+                    foreach (var (label, value) in BuildConnectionDetails(PendingConnection))
                     {
-                        details.AppendLine($"Owner: {PendingConnection.ProcessOwner}");
+                        details.AppendLine($"{label}: {value}");
+                    }
+                }
+                else if (RuleChange != null)
+                {
+                    details.AppendLine("Type: New Rule Detected");
+                    details.AppendLine($"Rule Name: {RuleChange.Name}");
+
+                    if (!string.IsNullOrWhiteSpace(RuleChange.ApplicationName))
+                    {
+                        details.AppendLine($"Path: {RuleChange.ApplicationName}");
                     }
 
-                    if (!string.IsNullOrEmpty(PendingConnection.ParentProcessId))
+                    if (!string.IsNullOrWhiteSpace(RuleChange.Publisher))
                     {
-                        string parentDisplay = string.IsNullOrEmpty(PendingConnection.ParentProcessName) ?
-                            PendingConnection.ParentProcessId : $"{PendingConnection.ParentProcessName} (PID: {PendingConnection.ParentProcessId})";
-                        details.AppendLine($"Parent Process: {parentDisplay}");
-                    }
-                    details.AppendLine($"Service: {PendingConnection.ServiceName}");
-                    details.AppendLine($"Direction: {PendingConnection.Direction}");
-                    if (!string.IsNullOrEmpty(PendingConnection.CommandLine))
-                    {
-                        details.AppendLine($"CMD: {PendingConnection.CommandLine}");
+                        details.AppendLine($"Publisher: {RuleChange.Publisher}");
                     }
                 }
-                // clipboard retry logic
-                for (int i = 0; i < 5; i++)
+
+                for (int attempt = 0; ; attempt++)
                 {
                     try
                     {
                         Clipboard.SetText(details.ToString());
                         break;
                     }
-                    catch (ExternalException)
+                    catch (ExternalException) when (attempt < 4)
                     {
-                        if (i == 4)
-                        {
-                            throw;
-                        }
-
                         await Task.Delay(50);
                     }
                 }
 
                 copyDetailsButton.Text = "Copied";
-
                 await Task.Delay(2000);
 
                 if (!IsDisposed && IsHandleCreated)
@@ -593,7 +583,8 @@ namespace MinimalFirewall
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"[WARN] NotifierForm.copyDetailsButton_Click failed: {ex.Message}");
+                Debug.WriteLine(
+                    $"[WARN] NotifierForm.CopyDetailsButton_Click failed: {ex.Message}");
             }
         }
 
