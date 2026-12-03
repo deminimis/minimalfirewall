@@ -963,7 +963,6 @@ namespace MinimalFirewall
             _eventListenerService.SnoozeNotificationsForApp(
                 pending.AppPath,
                 TimeSpan.FromSeconds(10));
-
             _eventListenerService.ClearPendingNotification(
                 pending.AppPath,
                 pending.Direction);
@@ -978,12 +977,18 @@ namespace MinimalFirewall
                     "Allow",
                     StringComparison.OrdinalIgnoreCase))
             {
-                _actionsService.ApplyWildcardMatch(
-                    pending.AppPath,
-                    pending.ServiceName,
-                    newRule);
+                var payload = new ApplyWildcardMatchPayload
+                {
+                    AppPath = pending.AppPath,
+                    ServiceName = pending.ServiceName,
+                    Rule = newRule
+                };
 
-                _dataService.InvalidateRuleCache();
+                _backgroundTaskService.EnqueueTask(
+                    new FirewallTask(
+                        FirewallTaskType.ApplyWildcardMatch,
+                        payload,
+                        "Applying wildcard match..."));
             }
 
             PendingConnections.Remove(pending);

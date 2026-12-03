@@ -474,16 +474,39 @@ namespace MinimalFirewall
 
         private bool CheckWildcardMatch(string appPath, string serviceName)
         {
-            var matchingRule = _wildcardRuleService.Match(appPath);
-            if (matchingRule != null)
+            WildcardRule? matchingRule = _wildcardRuleService.Match(appPath);
+            if (matchingRule == null)
             {
-                if (matchingRule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase) && ActionsService != null)
-                {
-                    ActionsService.ApplyWildcardMatch(appPath, serviceName, matchingRule);
-                }
-                return true;
+                return false;
             }
-            return false;
+
+            if (matchingRule.Action.StartsWith(
+                    "Allow",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                if (BackgroundTaskService == null)
+                {
+                    _logAction(
+                        $"[Wildcard] Cannot apply match because the " +
+                        $"background task service is unavailable: {appPath}");
+                    return false;
+                }
+
+                var payload = new ApplyWildcardMatchPayload
+                {
+                    AppPath = appPath,
+                    ServiceName = serviceName,
+                    Rule = matchingRule
+                };
+
+                BackgroundTaskService.EnqueueTask(
+                    new FirewallTask(
+                        FirewallTaskType.ApplyWildcardMatch,
+                        payload,
+                        "Applying wildcard match..."));
+            }
+
+            return true;
         }
 
         private async Task<bool> CheckAutoAllowTrustedAsync(string appPath, string direction)

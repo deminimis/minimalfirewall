@@ -31,7 +31,7 @@ namespace MinimalFirewall
         private readonly WildcardRuleService _wildcardRuleService = wildcardRuleService;
         private readonly FirewallDataService _dataService = dataService;
 
-        private readonly object _wildcardApplyLock = new();
+        
 
         // Timer cleanup management
         private readonly ConcurrentDictionary<string, System.Threading.Timer> _temporaryRuleTimers = new();
@@ -2039,9 +2039,9 @@ namespace MinimalFirewall
         }
 
         public void ApplyWildcardMatch(
-    string appPath,
-    string serviceName,
-    WildcardRule rule)
+            string appPath,
+            string serviceName,
+            WildcardRule rule)
         {
             if (rule == null ||
                 string.IsNullOrWhiteSpace(appPath) ||
@@ -2085,52 +2085,49 @@ namespace MinimalFirewall
 
             appPath = PathResolver.NormalizePath(appPath);
 
-            lock (_wildcardApplyLock)
+            string[] services = serviceName.Split(
+                [',', ' '],
+                StringSplitOptions.RemoveEmptyEntries |
+                StringSplitOptions.TrimEntries);
+
+            bool isServiceHost = Path.GetFileName(appPath).Equals(
+                "svchost.exe",
+                StringComparison.OrdinalIgnoreCase);
+
+            IEnumerable<string?> targets = services.Length > 0
+                ? services.Distinct(StringComparer.OrdinalIgnoreCase)
+                : isServiceHost
+                    ? ["*"]
+                    : [null];
+
+            foreach (string? targetService in targets)
             {
-                string[] services = serviceName.Split(
-                    [',', ' '],
-                    StringSplitOptions.RemoveEmptyEntries |
-                    StringSplitOptions.TrimEntries);
+                string targetName =
+                    string.IsNullOrEmpty(targetService) ||
+                    targetService == "*"
+                        ? Path.GetFileNameWithoutExtension(appPath)
+                        : targetService;
 
-                bool isServiceHost = Path.GetFileName(appPath).Equals(
-                    "svchost.exe",
-                    StringComparison.OrdinalIgnoreCase);
-
-                IEnumerable<string?> targets = services.Length > 0
-                    ? services.Distinct(StringComparer.OrdinalIgnoreCase)
-                    : isServiceHost
-                        ? ["*"]
-                        : [null];
-
-                foreach (string? targetService in targets)
+                if (directions.HasFlag(Directions.Incoming))
                 {
-                    string targetName =
-                        string.IsNullOrEmpty(targetService) ||
-                        targetService == "*"
-                            ? Path.GetFileNameWithoutExtension(appPath)
-                            : targetService;
+                    CreateWildcardRulesForDirection(
+                        appPath,
+                        targetService,
+                        targetName,
+                        Directions.Incoming,
+                        action,
+                        rule);
+                }
 
-                    if (directions.HasFlag(Directions.Incoming))
-                    {
-                        CreateWildcardRulesForDirection(
-                            appPath,
-                            targetService,
-                            targetName,
-                            Directions.Incoming,
-                            action,
-                            rule);
-                    }
-
-                    if (directions.HasFlag(Directions.Outgoing))
-                    {
-                        CreateWildcardRulesForDirection(
-                            appPath,
-                            targetService,
-                            targetName,
-                            Directions.Outgoing,
-                            action,
-                            rule);
-                    }
+                if (directions.HasFlag(Directions.Outgoing))
+                {
+                    CreateWildcardRulesForDirection(
+                        appPath,
+                        targetService,
+                        targetName,
+                        Directions.Outgoing,
+                        action,
+                        rule);
                 }
             }
 

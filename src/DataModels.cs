@@ -273,6 +273,7 @@ public enum FirewallTaskType
     CreateAdvancedRule,
     EditAdvancedRule,
     AddWildcardRule,
+    ApplyWildcardMatch,
     SetGroupEnabledState,
     UpdateWildcardRule,
     RemoveWildcardRule,
@@ -369,6 +370,12 @@ public sealed record ApplicationRuleDeletionPreview
     public IReadOnlyList<string> RuleTypes { get; init; } = [];
 }
 public record DeleteWildcardRulePayload { public WildcardRule Wildcard { get; init; } = new(); }
+    public sealed record ApplyWildcardMatchPayload
+{
+    public string AppPath { get; init; } = string.Empty;
+    public string ServiceName { get; init; } = string.Empty;
+    public WildcardRule Rule { get; init; } = new();
+}
 public record ProcessPendingConnectionPayload { public PendingConnectionViewModel PendingConnection { get; init; } = new(); public string Decision { get; init; } = ""; public TimeSpan Duration { get; init; } = default; public bool TrustPublisher { get; init; } = false; }
 public record ForeignRuleChangePayload { public FirewallRuleChange Change { get; init; } = new(); public bool Acknowledge { get; init; } = true; }
 public record AllForeignRuleChangesPayload { public List<FirewallRuleChange> Changes { get; init; } = []; }

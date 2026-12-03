@@ -394,7 +394,15 @@ namespace MinimalFirewall
                 [FirewallTaskType.AcceptAllForeignRules] = new ActionHandler<AllForeignRuleChangesPayload>(
                 p => _actionsService.AcceptAllForeignRules(p.Changes), TaskResult.None),
                 [FirewallTaskType.AddWildcardRule] = new ActionHandler<WildcardRule>(
-                p => _wildcardRuleService.AddRule(p), TaskResult.WildcardOnly),
+                p => _wildcardRuleService.AddRule(p),
+                TaskResult.WildcardOnly),
+                            [FirewallTaskType.ApplyWildcardMatch] =
+                new ActionHandler<ApplyWildcardMatchPayload>(
+                    p => _actionsService.ApplyWildcardMatch(
+                        p.AppPath,
+                        p.ServiceName,
+                        p.Rule),
+                    TaskResult.CacheOnly),
                 [FirewallTaskType.UpdateWildcardRule] = new ActionHandler<UpdateWildcardRulePayload>(
                 p => _actionsService.UpdateWildcardRule(p.OldRule, p.NewRule), new TaskResult(true, true)),
                 [FirewallTaskType.RemoveWildcardRule] = new ActionHandler<DeleteWildcardRulePayload>(
