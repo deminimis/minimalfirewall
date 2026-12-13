@@ -974,25 +974,8 @@ namespace MinimalFirewall
                         if (wildcardDialog.ShowDialog(this) == DialogResult.OK)
                         {
                             var newRule = wildcardDialog.NewRule;
-                            if (FirewallRuntime.UsesService)
-                            {
-                                try { _mainViewModel.CreateWildcardRule(pending, newRule); }
-                                catch (Exception ex) { Messenger.MessageBox(ex.Message, "Wildcard decision failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-                            }
-                            else
-                            {
-                            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, newRule));
-
-                            string decision = newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow";
-                            var allowPayload = new ProcessPendingConnectionPayload
-                            {
-                                PendingConnection = pending,
-                                Decision = decision,
-                                Duration = default,
-                                TrustPublisher = false
-                            };
-                            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, allowPayload));
-                            }
+                            try { _mainViewModel.CreateWildcardRule(pending, newRule); }
+                            catch (Exception ex) { Messenger.MessageBox(ex.Message, "Wildcard decision failed", MessageBoxButtons.OK, MessageBoxIcon.Error); }
                         }
 
                         lock (_popupLock)
