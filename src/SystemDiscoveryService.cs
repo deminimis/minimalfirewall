@@ -199,21 +199,27 @@ namespace MinimalFirewall
 
         public static async Task<string> CalculateSHA256Async(string filePath)
         {
-            if (!File.Exists(filePath))
-            {
-                return string.Empty;
-            }
-
             try
             {
-                using var sha256 = SHA256.Create();
-                using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                byte[] hash = await sha256.ComputeHashAsync(stream);
-                return BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+                await using var stream = new FileStream(
+                    filePath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite,
+                    bufferSize: 81920,
+                    useAsync: true);
+
+                return Convert.ToHexString(
+                    await SHA256.HashDataAsync(stream))
+                    .ToLowerInvariant();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (
+                ex is IOException or
+                UnauthorizedAccessException or
+                CryptographicException)
             {
-                Debug.WriteLine($"Failed to hash file: {ex.Message}");
+                Debug.WriteLine(
+                    $"Failed to hash '{filePath}': {ex.Message}");
                 return string.Empty;
             }
         }

@@ -80,6 +80,12 @@ namespace MinimalFirewall
                     }
                     control.Margin = new Padding(0, S(4), S(10), S(4));
                     row.Controls.Add(control);
+                    if (control is ComboBox combo)
+                    {
+                        void SizeComboRow() => row.MinimumSize = new Size(0, combo.PreferredHeight + combo.Margin.Vertical);
+                        combo.FontChanged += (_, _) => SizeComboRow();
+                        SizeComboRow();
+                    }
                 }
                 return row;
             }
@@ -129,6 +135,7 @@ namespace MinimalFirewall
                 Row(closeToTraySwitch),
                 Row(darkModeSwitch, autoThemeSwitch),
                 Row(showAppIconsSwitch),
+                Row(searchEngineLabel, searchEngineComboBox),
                 Row(autoRefreshLabel1, autoRefreshTextBox, autoRefreshLabel2));
 
             var monitoring = Card("Notifications & monitoring",
@@ -346,6 +353,10 @@ namespace MinimalFirewall
                 StyleButton(btn);
             }
 
+            searchEngineComboBox.FlatStyle = FlatStyle.Flat;
+            searchEngineComboBox.BackColor = Theme.Colors.Surface;
+            searchEngineComboBox.ForeColor = Theme.Colors.TextActive;
+
             // Apply theme to dividers
             dividerPanel1.BackColor = Theme.Colors.ControlDark;
             dividerPanel2.BackColor = Theme.Colors.ControlDark;
@@ -381,6 +392,7 @@ namespace MinimalFirewall
                 managePublishersButton.Enabled = true;
                 dnsRefreshNumericUpDown.Value = Math.Clamp(_appSettings.DnsRefreshIntervalMinutes > 0 ? _appSettings.DnsRefreshIntervalMinutes : 4,
                     dnsRefreshNumericUpDown.Minimum, dnsRefreshNumericUpDown.Maximum);
+                searchEngineComboBox.SelectedItem = searchEngineComboBox.Items.Contains(_appSettings.SearchEngine) ? _appSettings.SearchEngine : "Google";
                 RefreshServiceStatus();
             }
             finally { _loadingSettings = wasLoading; }
@@ -480,6 +492,7 @@ namespace MinimalFirewall
             IconVisibilityChanged?.Invoke();
             AutoRefreshTimerChanged?.Invoke();
             _appSettings.DnsRefreshIntervalMinutes = (int)dnsRefreshNumericUpDown.Value;
+            if (searchEngineComboBox.SelectedItem is string engine) _appSettings.SearchEngine = engine;
             _appSettings.Save();
         }
 
@@ -993,11 +1006,28 @@ namespace MinimalFirewall
             }
         }
 
-        private void DnsRefreshNumericUpDown_ValueChanged(object sender, EventArgs e)
+        private void DnsRefreshNumericUpDown_ValueChanged(
+            object sender,
+            EventArgs e)
         {
             if (_loadingSettings) return;
-            SaveSettingsFromUI();
-            _appSettings.QueueSave();
+            int value = (int)dnsRefreshNumericUpDown.Value;
+
+            if (_appSettings != null &&
+                value != _appSettings.DnsRefreshIntervalMinutes)
+            {
+                _appSettings.DnsRefreshIntervalMinutes = value;
+                _appSettings.QueueSave();
+            }
+        }
+
+        private void SearchEngineComboBox_SelectedIndexChanged(object? sender, EventArgs e)
+        {
+            if (!_loadingSettings && _appSettings != null &&
+                searchEngineComboBox.SelectedItem is string engine)
+            {
+                _appSettings.SearchEngine = engine;
+            }
         }
 
         private void Label1_Click(object sender, EventArgs e)

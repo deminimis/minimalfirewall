@@ -136,7 +136,6 @@ namespace MinimalFirewall
             if (ruleToEdit != null)
             {
                 Text = "Edit Wildcard Rule";
-                NewRule = ruleToEdit;
                 PopulateForm(ruleToEdit);
             }
         }
@@ -249,8 +248,13 @@ namespace MinimalFirewall
 
             // --- Object Creation ---
 
-            NewRule.FolderPath = PathResolver.NormalizePath(folderPath);
-            NewRule.ExeName = exeNameTextBox.Text;
+            NewRule.FolderPath =
+                 PathResolver.NormalizePath(folderPath).TrimEnd('\\', '/');
+
+            NewRule.ExeName =
+                string.IsNullOrWhiteSpace(exeNameTextBox.Text)
+                    ? "*"
+                    : exeNameTextBox.Text.Trim();
 
             string action = allowRadio.Checked ? "Allow" : "Block";
             string direction = directionCombo.Text;
@@ -264,12 +268,22 @@ namespace MinimalFirewall
             };
 
             // Use "*" if empty
-            NewRule.LocalPorts = string.IsNullOrWhiteSpace(localPortsTextBox.Text) ? "*" : localPortsTextBox.Text;
-            NewRule.RemotePorts = string.IsNullOrWhiteSpace(remotePortsTextBox.Text) ? "*" : remotePortsTextBox.Text;
-            NewRule.RemoteAddresses = string.IsNullOrWhiteSpace(remoteAddressTextBox.Text) ? "*" : remoteAddressTextBox.Text;
+            NewRule.LocalPorts =
+                NormalizeAny(localPortsTextBox.Text);
+
+            NewRule.RemotePorts =
+                NormalizeAny(remotePortsTextBox.Text);
+
+            NewRule.RemoteAddresses =
+                NormalizeAny(remoteAddressTextBox.Text);
 
             DialogResult = DialogResult.OK;
         }
+
+        private static string NormalizeAny(string? value) =>
+            string.IsNullOrWhiteSpace(value) || value.Trim() == "*"
+        ? "*"
+        : value.Trim();
 
         private void cancelButton_Click(object sender, EventArgs e)
         {

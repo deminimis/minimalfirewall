@@ -1083,7 +1083,9 @@ namespace MinimalFirewall
             DashboardActionProcessed?.Invoke(pending);
         }
 
-        public void CreateWildcardRule(PendingConnectionViewModel pending, WildcardRule newRule)
+        public void CreateWildcardRule(
+            PendingConnectionViewModel pending,
+            WildcardRule newRule)
         {
             if (FirewallRuntime.UsesService)
             {
@@ -1095,22 +1097,39 @@ namespace MinimalFirewall
                 FirewallRuntime.Client.NotifyState(response.State);
                 return;
             }
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            _eventListenerService.SnoozeNotificationsForApp(
+                pending.AppPath,
+                TimeSpan.FromSeconds(10));
+            _eventListenerService.ClearPendingNotification(
+                pending.AppPath,
+                pending.Direction);
 
-            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, newRule));
+            _backgroundTaskService.EnqueueTask(
+                new FirewallTask(
+                    FirewallTaskType.AddWildcardRule,
+                    newRule,
+                    "Saving wildcard definition..."));
 
-            string decision = newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow";
-            var allowPayload = new ProcessPendingConnectionPayload
+            if (newRule.Action.StartsWith(
+                    "Allow",
+                    StringComparison.OrdinalIgnoreCase))
             {
-                PendingConnection = pending,
-                Decision = decision,
-                Duration = default,
-                TrustPublisher = false
-            };
-            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, allowPayload));
+                var payload = new ApplyWildcardMatchPayload
+                {
+                    AppPath = pending.AppPath,
+                    ServiceName = pending.ServiceName,
+                    Rule = newRule
+                };
+
+                _backgroundTaskService.EnqueueTask(
+                    new FirewallTask(
+                        FirewallTaskType.ApplyWildcardMatch,
+                        payload,
+                        "Applying wildcard match..."));
+            }
 
             PendingConnections.Remove(pending);
+            DashboardActionProcessed?.Invoke(pending);
         }
 
         private HashSet<RuleType> GetCurrentRuleTypeFilters()

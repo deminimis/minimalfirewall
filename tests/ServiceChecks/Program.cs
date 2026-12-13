@@ -221,7 +221,10 @@ internal static class Program
             [FirewallTaskType.DeleteallFirewallRules] = new object(),
             [FirewallTaskType.ImportRules] = new ImportRulesPayload { JsonContent = "{\"AdvancedRules\":[]}", Replace = true }
         };
-        Assert(payloads.Count == 25 && Enum.GetValues<FirewallTaskType>().All(payloads.ContainsKey), "Every whitelisted task must have a roundtrip check.");
+        // The service queues wildcard matches itself; clients must not be able to send them.
+        Assert(payloads.Count == 25 && Enum.GetValues<FirewallTaskType>().Where(t => t != FirewallTaskType.ApplyWildcardMatch).All(payloads.ContainsKey), "Every whitelisted task must have a roundtrip check.");
+        await RejectAsync<InvalidDataException>(() => Task.FromResult(ServiceRequest.FromTask(new FirewallTask(FirewallTaskType.ApplyWildcardMatch,
+            new ApplyWildcardMatchPayload { AppPath = rule.ApplicationName, ServiceName = "", Rule = wildcard })).DecodeTask()));
         foreach (var (kind, payload) in payloads)
         {
             using var wire = new MemoryStream();

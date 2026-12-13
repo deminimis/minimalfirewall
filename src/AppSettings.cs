@@ -13,6 +13,7 @@ namespace MinimalFirewall
     {
         public int DisplayIndex { get; set; }
         public int Width { get; set; }
+        public bool Visible { get; set; } = true;
     }
 
     public class AppSettings : INotifyPropertyChanged
@@ -39,6 +40,7 @@ namespace MinimalFirewall
         private bool _autoAllowWhitelistedPublishers = false;
         private bool _autoAllowSystemSignedApps = false;
         private bool _alertOnForeignRules = true;
+        private string _searchEngine = "Google";
         private bool _filterPrograms = true;
         private bool _filterServices = true;
         private bool _filterUwp = true;
@@ -56,6 +58,12 @@ namespace MinimalFirewall
         private System.Collections.Generic.Dictionary<string, ColumnState>? _dashboardColumns = [];
         private System.Collections.Generic.Dictionary<string, ColumnState>? _rulesColumns = [];
         private System.Collections.Generic.Dictionary<string, ColumnState>? _applicationsColumns = [];
+        private System.Collections.Generic.Dictionary<string, ColumnState>? _liveConnectionsColumns = [];
+        private System.Collections.Generic.Dictionary<string, ColumnState>? _auditColumns = [];
+        private System.Collections.Generic.Dictionary<string, ColumnState>? _applicationRulesColumns = [];
+        private System.Collections.Generic.Dictionary<string, ColumnState>? _applicationAttemptsColumns = [];
+        private System.Collections.Generic.Dictionary<string, ColumnState>? _groupsColumns = [];
+        private System.Collections.Generic.Dictionary<string, ColumnState>? _wildcardColumns = [];
         private List<string> _autoAllowExclusions =
         [
             Path.GetTempPath(),
@@ -90,6 +98,7 @@ namespace MinimalFirewall
         {
             get => _alertOnForeignRules; set => SetField(ref _alertOnForeignRules, value);
         }
+        public string SearchEngine { get => _searchEngine; set => SetField(ref _searchEngine, value); }
         public bool FilterPrograms { get => _filterPrograms; set => SetField(ref _filterPrograms, value); }
         public bool FilterServices { get => _filterServices; set => SetField(ref _filterServices, value); }
         public bool FilterUwp { get => _filterUwp; set => SetField(ref _filterUwp, value); }
@@ -120,6 +129,42 @@ namespace MinimalFirewall
         {
             get => _applicationsColumns ??= [];
             set => SetField(ref _applicationsColumns, value);
+        }
+
+        public System.Collections.Generic.Dictionary<string, ColumnState> LiveConnectionsColumns
+        {
+            get => _liveConnectionsColumns ??= [];
+            set => SetField(ref _liveConnectionsColumns, value);
+        }
+
+        public System.Collections.Generic.Dictionary<string, ColumnState> AuditColumns
+        {
+            get => _auditColumns ??= [];
+            set => SetField(ref _auditColumns, value);
+        }
+
+        public System.Collections.Generic.Dictionary<string, ColumnState> ApplicationRulesColumns
+        {
+            get => _applicationRulesColumns ??= [];
+            set => SetField(ref _applicationRulesColumns, value);
+        }
+
+        public System.Collections.Generic.Dictionary<string, ColumnState> ApplicationAttemptsColumns
+        {
+            get => _applicationAttemptsColumns ??= [];
+            set => SetField(ref _applicationAttemptsColumns, value);
+        }
+
+        public System.Collections.Generic.Dictionary<string, ColumnState> GroupsColumns
+        {
+            get => _groupsColumns ??= [];
+            set => SetField(ref _groupsColumns, value);
+        }
+
+        public System.Collections.Generic.Dictionary<string, ColumnState> WildcardColumns
+        {
+            get => _wildcardColumns ??= [];
+            set => SetField(ref _wildcardColumns, value);
         }
 
         private int _dnsRefreshIntervalMinutes = 4;

@@ -286,7 +286,7 @@ internal sealed class ServiceEngine : IDisposable
                     if (task.Payload is ProcessPendingConnectionPayload decision)
                     {
                         pending = _notifications.Get(decision.PendingConnection.ServiceEventId, peer);
-                        if (decision.Decision is not ("Allow" or "Block" or "TemporaryAllow" or "Ignore"))
+                        if (decision.Decision is not ("Allow" or "AllowLocalNetwork" or "Block" or "TemporaryAllow" or "Ignore"))
                             throw new InvalidDataException("Unknown pending-connection decision.");
                         if (decision.Duration < TimeSpan.Zero || decision.Duration > TimeSpan.FromDays(30))
                             throw new InvalidDataException("Invalid decision duration.");
