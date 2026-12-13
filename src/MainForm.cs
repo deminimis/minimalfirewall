@@ -250,6 +250,7 @@ namespace MinimalFirewall
             if (state.RulesRevision != _serviceRulesRevision)
             {
                 _serviceRulesRevision = state.RulesRevision;
+                UpdateBlockAllTrayState();
                 _dataService.InvalidateRuleCache();
                 if (Visible && mainTabControl.SelectedTab?.Name is "rulesTabPage" or "applicationsTabPage")
                     _ = ForceDataRefreshAsync(false, false);

@@ -7,7 +7,7 @@ internal enum ServiceOperation
 {
     Ping, Subscribe, GetState, Task, ToggleLockdown, TemporaryAllowAll, CleanupRules,
     SetPolicy, AddPublisher, RemovePublisher, RebuildBaseline, SetStartup,
-    Install, Uninstall, GetForeignRules, ResetFirewall, CreateWildcardAndResolve
+    Install, Uninstall, GetForeignRules, ResetFirewall, CreateWildcardAndResolve, SetBlockAllTraffic
 }
 
 internal sealed record ServiceRequest
@@ -98,7 +98,12 @@ internal sealed record MachinePolicy
     }
 }
 
-internal sealed record WildcardDecision(Guid ServiceEventId, WildcardRule Rule);
+internal sealed record WildcardDecision(Guid ServiceEventId, WildcardRule Rule)
+{
+    // Keeps the wildcard's protocol, port and address limits; a plain Allow decision would open the whole application.
+    internal FirewallTask ToTask(PendingConnectionViewModel pending) => new(FirewallTaskType.ApplyWildcardMatch,
+        new ApplyWildcardMatchPayload { AppPath = pending.AppPath, ServiceName = pending.ServiceName, Rule = Rule });
+}
 
 internal sealed record ServiceState
 {

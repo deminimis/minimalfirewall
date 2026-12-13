@@ -860,6 +860,22 @@ namespace MinimalFirewall
 
         public void SetBlockAllTraffic(bool enable)
         {
+            if (FirewallRuntime.UsesService)
+            {
+                try
+                {
+                    var response = FirewallRuntime.Client!.Execute(new() { Operation = ServiceOperation.SetBlockAllTraffic, Flag = enable });
+                    FirewallRuntime.Client.NotifyState(response.State);
+                }
+                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223) { }
+                catch (Exception ex)
+                {
+                    activityLogger.LogException("SetBlockAllTraffic", ex);
+                    SafeShowMessageBox(ex.Message, "Block All Traffic", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                return;
+            }
+            if (!FirewallRuntime.CanQueueMutation()) return;
             const string description =
                 "Blocks all network traffic, including allowed programs, until " +
                 "turned off from the Minimal Firewall tray menu.";

@@ -193,6 +193,11 @@ internal static class Program
         var wildcard = new WildcardRule { FolderPath = @"C:\Synthetic", ExeName = "*.exe", Action = "Allow (Outgoing)", Protocol = 6 };
         var change = new FirewallRuleChange { Rule = rule, Type = ChangeType.Modified, Publisher = "Synthetic publisher" };
         var pending = Pending(11, FirstSid);
+        var limited = new WildcardRule { FolderPath = wildcard.FolderPath, ExeName = "*.exe", Action = wildcard.Action, Protocol = 6, RemotePorts = "443", RemoteAddresses = "192.0.2.1" };
+        var decision = JsonSerializer.SerializeToElement(new WildcardDecision(pending.ServiceEventId, limited)).Deserialize<WildcardDecision>()!.ToTask(pending);
+        Assert(decision is { TaskType: FirewallTaskType.ApplyWildcardMatch, Payload: ApplyWildcardMatchPayload
+            { Rule: { Protocol: 6, RemotePorts: "443", RemoteAddresses: "192.0.2.1" } } applied } && applied.AppPath == pending.AppPath,
+            "A wildcard decision must keep its port and address limits.");
         var payloads = new Dictionary<FirewallTaskType, object>
         {
             [FirewallTaskType.ApplyApplicationRule] = new ApplyApplicationRulePayload { AppPaths = [rule.ApplicationName], Action = "Block (Outgoing)", AutoAllowedPublisher = "Synthetic publisher" },

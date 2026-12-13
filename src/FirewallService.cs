@@ -309,14 +309,15 @@ internal sealed class ServiceEngine : IDisposable
                     var wildcard = request.Payload.Deserialize<WildcardDecision>() ?? throw new InvalidDataException("Missing wildcard decision.");
                     var wildcardPending = _notifications.Get(wildcard.ServiceEventId, peer);
                     await _tasks.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcard.Rule), stop).ConfigureAwait(false);
-                    await _tasks.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.ProcessPendingConnection,
-                        new ProcessPendingConnectionPayload { PendingConnection = wildcardPending,
-                            Decision = wildcard.Rule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow" }), stop).ConfigureAwait(false);
+                    await _tasks.ExecuteTaskAsync(wildcard.ToTask(wildcardPending), stop).ConfigureAwait(false);
                     _notifications.Resolve(wildcardPending, allMatching: true);
                     break;
                 case ServiceOperation.TemporaryAllowAll:
                     if (request.Number is < 1 or > 1440) throw new InvalidDataException("Invalid allow-all duration.");
                     _actions.CreateTemporaryAllowAllOutbound(TimeSpan.FromMinutes(request.Number));
+                    break;
+                case ServiceOperation.SetBlockAllTraffic:
+                    _actions.SetBlockAllTraffic(request.Flag);
                     break;
                 case ServiceOperation.CleanupRules:
                     var names = await _actions.CleanUpOrphanedRulesAsync(stop, null).ConfigureAwait(false);
