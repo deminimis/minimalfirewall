@@ -5,6 +5,7 @@ using System.Xml;
 using System.Collections.Concurrent;
 using MinimalFirewall.TypedObjects;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Threading.Tasks;
@@ -29,6 +30,7 @@ namespace MinimalFirewall
         private const string DirectionOutboundCode = "%%14593";
         private const string DirectionInbound = "Incoming";
         private const string DirectionOutbound = "Outgoing";
+        private static readonly IPAddress Ipv6AllNodesMulticast = IPAddress.Parse("ff02::1");
         private readonly FirewallDataService _dataService;
         private readonly WildcardRuleService _wildcardRuleService;
         private readonly Func<bool> _isLockdownEnabled;
@@ -264,6 +266,14 @@ namespace MinimalFirewall
 
                 string serviceName = (xmlServiceName == "N/A" || string.IsNullOrEmpty(xmlServiceName)) ?
                                      string.Empty : xmlServiceName;
+
+                // Issue #173: On inbound events the multicast destination is the local address.
+                // These kernel events are still recorded in Windows Security, but need no app decision.
+                if (direction == DirectionInbound && serviceName.Length == 0 &&
+                    IsSystemIcmpv6ToAllNodes(rawAppPath, pidStr, protocol, remoteAddress, localAddress))
+                {
+                    return;
+                }
 
                 if (!string.IsNullOrEmpty(rawAppPath) && rawAppPath.Contains(_currentAssemblyName, StringComparison.OrdinalIgnoreCase))
                 {
@@ -616,6 +626,35 @@ namespace MinimalFirewall
             }
 
             return false;
+        }
+
+        private static bool IsSystemIcmpv6ToAllNodes(
+            string application, string processId, string protocol, string sourceIp, string destinationIp)
+        {
+            if (protocol != "58" || !application.Equals("System", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Event 5157 can represent the process ID as a decimal or hexadecimal pointer.
+            bool hexPid = processId.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+            if (!uint.TryParse(hexPid ? processId.AsSpan(2) : processId.AsSpan(),
+                    hexPid ? NumberStyles.AllowHexSpecifier : NumberStyles.None,
+                    CultureInfo.InvariantCulture, out uint pid) || pid != 4)
+            {
+                return false;
+            }
+
+            // 5157 has no dedicated ICMP type field. Match only the reported link-local
+            // source and all-nodes destination pattern, without inferring a type from ports.
+            if (!IPAddress.TryParse(sourceIp, out var source) || !source.IsIPv6LinkLocal ||
+                !IPAddress.TryParse(destinationIp, out var destination) || !destination.IsIPv6Multicast)
+            {
+                return false;
+            }
+
+            destination.ScopeId = 0; // The interface zone does not change the multicast group.
+            return destination.Equals(Ipv6AllNodesMulticast);
         }
 
         private static bool IsNetworkNoise(string remoteIp)
