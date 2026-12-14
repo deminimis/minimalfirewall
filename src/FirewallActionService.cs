@@ -12,6 +12,8 @@ using System.Diagnostics;
 using System;
 using System.Threading;
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace MinimalFirewall
 {
@@ -694,7 +696,11 @@ namespace MinimalFirewall
                 List<string> deleted =
                     FirewallRuleService.DeleteRulesByDescription(description);
 
-                // Compatibility with rules made by older versions.
+                string previousDescription =
+                    $"{MFWConstants.WildcardDescriptionPrefix}{GetWildcardKey(wildcard)}]";
+                deleted.AddRange(FirewallRuleService.DeleteRulesByDescription(previousDescription));
+
+                // Older rules were tagged only by folder, which can be shared by several definitions.
                 if (deleted.Count == 0)
                 {
                     string legacyDescription =
@@ -1782,12 +1788,19 @@ namespace MinimalFirewall
 
             if (FwRuleType == null)
             {
-                activityLogger.LogDebug("[FATAL] Could not load HNetCfg.FWRule type. Firewall API unavailable.");
+                const string error = "Could not load HNetCfg.FWRule type. Firewall API unavailable.";
+                if (vm.Type == RuleType.Wildcard)
+                {
+                    throw new InvalidOperationException(error);
+                }
+
+                activityLogger.LogDebug($"[FATAL] {error}");
                 return;
             }
 
             var firewallRule = (INetFwRule2)Activator.CreateInstance(FwRuleType)!;
             bool ownershipTransferred = false;
+            string stage = "setting rule properties";
 
             try
             {
@@ -1865,14 +1878,16 @@ namespace MinimalFirewall
                     firewallRule.InterfaceTypes = "All";
                 }
 
-                FirewallRuleService.CreateRule(firewallRule);
+                stage = "checking or adding the rule in Windows Firewall";
+                // CreateRule releases the COM object even if it throws.
                 ownershipTransferred = true;
+                FirewallRuleService.CreateRule(firewallRule, requireExactRule: vm.Type == RuleType.Wildcard);
 
                 activityLogger.LogChange("Advanced Rule Created", vm.Name);
             }
             catch (Exception ex)
             {
-                activityLogger.LogException($"[FATAL] CreateSingleAdvancedRule failed for '{vm.Name}'", ex);
+                activityLogger.LogException($"[FATAL] CreateSingleAdvancedRule failed for '{vm.Name}' while {stage}", ex);
                 throw;
             }
             finally
@@ -2050,37 +2065,28 @@ namespace MinimalFirewall
                     out Actions action,
                     out Directions directions))
             {
-                return;
+                throw new ArgumentException("A wildcard definition, application path and action are required.");
             }
 
             if (!ValidationUtility.ValidatePortString(
                     rule.LocalPorts,
                     out string localPortError))
             {
-                activityLogger.LogDebug(
-                    $"[ApplyWildcardMatch] Invalid local ports " +
-                    $"'{rule.LocalPorts}': {localPortError}");
-                return;
+                throw new ArgumentException($"Invalid wildcard local ports '{rule.LocalPorts}': {localPortError}");
             }
 
             if (!ValidationUtility.ValidatePortString(
                     rule.RemotePorts,
                     out string remotePortError))
             {
-                activityLogger.LogDebug(
-                    $"[ApplyWildcardMatch] Invalid remote ports " +
-                    $"'{rule.RemotePorts}': {remotePortError}");
-                return;
+                throw new ArgumentException($"Invalid wildcard remote ports '{rule.RemotePorts}': {remotePortError}");
             }
 
             if (!ValidationUtility.ValidateAddressString(
                     rule.RemoteAddresses,
                     out string remoteAddressError))
             {
-                activityLogger.LogDebug(
-                    $"[ApplyWildcardMatch] Invalid remote addresses " +
-                    $"'{rule.RemoteAddresses}': {remoteAddressError}");
-                return;
+                throw new ArgumentException($"Invalid wildcard remote addresses '{rule.RemoteAddresses}': {remoteAddressError}");
             }
 
             appPath = PathResolver.NormalizePath(appPath);
@@ -2215,9 +2221,13 @@ namespace MinimalFirewall
         private static string NormalizeAny(string? value) =>
             IsAny(value) ? "*" : value!.Trim();
 
-        private static string GetWildcardDescription(WildcardRule rule) =>
-            $"{MFWConstants.WildcardDescriptionPrefix}" +
-            $"{GetWildcardKey(rule)}]";
+        private static string GetWildcardDescription(WildcardRule rule)
+        {
+            // Firewall descriptions cannot contain '|'. Keep the definition key case-insensitive.
+            byte[] key = Encoding.UTF8.GetBytes(GetWildcardKey(rule).ToUpperInvariant());
+            string hash = Convert.ToHexString(SHA256.HashData(key));
+            return $"{MFWConstants.WildcardDescriptionPrefix}v2:{hash}]";
+        }
 
         private static string GetWildcardKey(WildcardRule rule) =>
             string.Join(

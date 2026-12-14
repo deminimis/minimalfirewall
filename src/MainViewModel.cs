@@ -399,26 +399,6 @@ namespace MinimalFirewall
 
         public void AddPendingConnection(PendingConnectionViewModel pending)
         {
-            var matchingRule = _wildcardRuleService.Match(pending.AppPath);
-            if (matchingRule != null)
-            {
-                if (matchingRule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase))
-                {
-                    var payload = new ApplyApplicationRulePayload
-                    {
-                        AppPaths = [pending.AppPath],
-                        Action = matchingRule.Action,
-                        WildcardSourcePath = matchingRule.FolderPath
-                    };
-                    _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, payload, "Applying wildcard match..."));
-                    return;
-                }
-                if (matchingRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-            }
-
             bool alreadyPending = PendingConnections.Any(p => p.AppPath.Equals(pending.AppPath, StringComparison.OrdinalIgnoreCase));
             if (!alreadyPending)
             {
@@ -956,17 +936,10 @@ namespace MinimalFirewall
             DashboardActionProcessed?.Invoke(pending);
         }
 
-        public void CreateWildcardRule(
+        public async Task<bool> CreateWildcardRuleAsync(
             PendingConnectionViewModel pending,
             WildcardRule newRule)
         {
-            _eventListenerService.SnoozeNotificationsForApp(
-                pending.AppPath,
-                TimeSpan.FromSeconds(10));
-            _eventListenerService.ClearPendingNotification(
-                pending.AppPath,
-                pending.Direction);
-
             _backgroundTaskService.EnqueueTask(
                 new FirewallTask(
                     FirewallTaskType.AddWildcardRule,
@@ -977,22 +950,24 @@ namespace MinimalFirewall
                     "Allow",
                     StringComparison.OrdinalIgnoreCase))
             {
-                var payload = new ApplyWildcardMatchPayload
+                bool applied = await _backgroundTaskService.ApplyWildcardMatchAsync(new ApplyWildcardMatchPayload
                 {
                     AppPath = pending.AppPath,
                     ServiceName = pending.ServiceName,
                     Rule = newRule
-                };
+                });
 
-                _backgroundTaskService.EnqueueTask(
-                    new FirewallTask(
-                        FirewallTaskType.ApplyWildcardMatch,
-                        payload,
-                        "Applying wildcard match..."));
+                if (!applied)
+                {
+                    return false;
+                }
             }
 
+            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(10));
+            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
             PendingConnections.Remove(pending);
             DashboardActionProcessed?.Invoke(pending);
+            return true;
         }
 
         private HashSet<RuleType> GetCurrentRuleTypeFilters()

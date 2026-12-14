@@ -342,21 +342,21 @@ namespace MinimalFirewall
                     return;
                 }
 
-                if (CheckWildcardMatch(appPath, serviceName))
+                WildcardRule? wildcard = _wildcardRuleService.Match(appPath);
+                if (wildcard != null)
                 {
-                    SnoozeNotificationsForApp(
-                        appPath,
-                        TimeSpan.FromSeconds(10));
+                    if (await TryApplyWildcardMatchAsync(appPath, serviceName, wildcard))
+                    {
+                        SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
+                        _logAction($"[EventListener] Suppressed popup: Wildcard rule matches for {appPath}");
 
-                    _logAction(
-                        $"[EventListener] Suppressed popup: " +
-                        $"Wildcard rule matches for {appPath}");
+                        ClearPendingNotification(appPath, direction);
+                        return;
+                    }
 
-                    ClearPendingNotification(appPath, direction);
-                    return;
+                    _logAction($"[Wildcard] Could not apply match for {appPath}; showing the blocked connection.");
                 }
-
-                if (await CheckAutoAllowTrustedAsync(appPath, direction))
+                else if (await CheckAutoAllowTrustedAsync(appPath, direction))
                 {
                     _logAction($"[EventListener] Suppressed popup: Auto-allowed trusted publisher for {appPath}");
                     ClearPendingNotification(appPath, direction);
@@ -472,41 +472,26 @@ namespace MinimalFirewall
             return serviceName.Equals("Ssdpsrv", StringComparison.OrdinalIgnoreCase);
         }
 
-        private bool CheckWildcardMatch(string appPath, string serviceName)
+        private async Task<bool> TryApplyWildcardMatchAsync(string appPath, string serviceName, WildcardRule rule)
         {
-            WildcardRule? matchingRule = _wildcardRuleService.Match(appPath);
-            if (matchingRule == null)
+            // A block wildcard only suppresses notifications; it needs no concrete rule.
+            if (!rule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var backgroundTasks = BackgroundTaskService;
+            if (backgroundTasks == null)
             {
                 return false;
             }
 
-            if (matchingRule.Action.StartsWith(
-                    "Allow",
-                    StringComparison.OrdinalIgnoreCase))
+            return await backgroundTasks.ApplyWildcardMatchAsync(new ApplyWildcardMatchPayload
             {
-                if (BackgroundTaskService == null)
-                {
-                    _logAction(
-                        $"[Wildcard] Cannot apply match because the " +
-                        $"background task service is unavailable: {appPath}");
-                    return false;
-                }
-
-                var payload = new ApplyWildcardMatchPayload
-                {
-                    AppPath = appPath,
-                    ServiceName = serviceName,
-                    Rule = matchingRule
-                };
-
-                BackgroundTaskService.EnqueueTask(
-                    new FirewallTask(
-                        FirewallTaskType.ApplyWildcardMatch,
-                        payload,
-                        "Applying wildcard match..."));
-            }
-
-            return true;
+                AppPath = appPath,
+                ServiceName = serviceName,
+                Rule = rule
+            });
         }
 
         private async Task<bool> CheckAutoAllowTrustedAsync(string appPath, string direction)
