@@ -125,6 +125,7 @@ namespace MinimalFirewall
                 Row(startOnStartupSwitch),
                 Row(darkModeSwitch, autoThemeSwitch),
                 Row(popupsSwitch),
+                Row(keepNotificationsOnTopSwitch),
                 Row(showAppIconsSwitch),
                 Row(trafficMonitorSwitch),
                 Row(loggingSwitch),
@@ -342,6 +343,7 @@ namespace MinimalFirewall
             darkModeSwitch.Checked = _appSettings.Theme == "Dark" || (_appSettings.Theme == "Auto" && Theme.IsSystemDarkMode());
             darkModeSwitch.Enabled = !autoThemeSwitch.Checked;
             popupsSwitch.Checked = _appSettings.IsPopupsEnabled;
+            keepNotificationsOnTopSwitch.Checked = _appSettings.KeepNotificationsOnTop;
             loggingSwitch.Checked = _appSettings.IsLoggingEnabled;
             autoRefreshTextBox.Text = _appSettings.AutoRefreshIntervalMinutes.ToString();
             trafficMonitorSwitch.Checked = _appSettings.IsTrafficMonitorEnabled;
@@ -367,6 +369,7 @@ namespace MinimalFirewall
             // _appSettings.Theme in sync; this line only runs on form close and must not clobber it.
             _appSettings.Theme = autoThemeSwitch.Checked ? "Auto" : (darkModeSwitch.Checked ? "Dark" : "Light");
             _appSettings.IsPopupsEnabled = popupsSwitch.Checked;
+            _appSettings.KeepNotificationsOnTop = keepNotificationsOnTopSwitch.Checked;
             _appSettings.IsLoggingEnabled = loggingSwitch.Checked;
 
             if (int.TryParse(autoRefreshTextBox.Text, out int val) && val >= 1)
@@ -468,6 +471,11 @@ namespace MinimalFirewall
         private void PopupsSwitch_CheckedChanged(object? sender, EventArgs e)
         {
             _appSettings?.IsPopupsEnabled = popupsSwitch.Checked;
+        }
+
+        private void KeepNotificationsOnTopSwitch_CheckedChanged(object? sender, EventArgs e)
+        {
+            _appSettings?.KeepNotificationsOnTop = keepNotificationsOnTopSwitch.Checked;
         }
 
         private void LoggingSwitch_CheckedChanged(object? sender, EventArgs e)

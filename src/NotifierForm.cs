@@ -212,8 +212,6 @@ namespace MinimalFirewall
         {
             base.OnLoad(e);
 
-            // Set notification above other apps
-            TopMost = true;
             Activate();
 
             try

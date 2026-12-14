@@ -635,6 +635,17 @@ namespace MinimalFirewall
                 SafeInvoke(DismissAllPopups);
             }
 
+            if (e.PropertyName == nameof(AppSettings.KeepNotificationsOnTop))
+            {
+                SafeInvoke(() =>
+                {
+                    foreach (var notifier in Application.OpenForms.OfType<NotifierForm>())
+                    {
+                        notifier.TopMost = _appSettings.KeepNotificationsOnTop;
+                    }
+                });
+            }
+
             if (e.PropertyName == nameof(AppSettings.DnsRefreshIntervalMinutes))
             {
                 _mainViewModel?.UpdateDnsTimerInterval();
@@ -715,7 +726,7 @@ namespace MinimalFirewall
                 bool isDark = IsDarkModeEnabled;
                 var notifier = new NotifierForm(rule, isDark);
                 notifier.FormClosed += RuleNotifier_FormClosed;
-                notifier.TopMost = true;
+                notifier.TopMost = _appSettings.KeepNotificationsOnTop;
                 notifier.Show();
             }
         }
@@ -796,7 +807,7 @@ namespace MinimalFirewall
                 var notifier = new NotifierForm(pending, isDark);
                 notifier.SearchEngine = _appSettings.SearchEngine;
                 notifier.FormClosed += Notifier_FormClosed;
-                notifier.TopMost = true;
+                notifier.TopMost = _appSettings.KeepNotificationsOnTop;
                 notifier.Show();
             }
         }
