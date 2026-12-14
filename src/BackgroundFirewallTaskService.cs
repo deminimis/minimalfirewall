@@ -81,10 +81,16 @@ namespace MinimalFirewall
             _worker = Task.Run(ProcessQueueAsync, _shutdownToken);
         }
 
-        internal async Task<bool> ApplyWildcardMatchAsync(ApplyWildcardMatchPayload payload)
+        internal Task<bool> ApplyWildcardMatchAsync(ApplyWildcardMatchPayload payload) =>
+            EnqueueAndWaitAsync(FirewallTaskType.ApplyWildcardMatch, payload, "Applying wildcard match...");
+
+        internal Task<bool> AddWildcardRuleAsync(WildcardRule rule) =>
+            EnqueueAndWaitAsync(FirewallTaskType.AddWildcardRule, rule, "Saving wildcard definition...");
+
+        private async Task<bool> EnqueueAndWaitAsync(FirewallTaskType taskType, object payload, string description)
         {
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            EnqueueTask(new FirewallTask(FirewallTaskType.ApplyWildcardMatch, payload, "Applying wildcard match...")
+            EnqueueTask(new FirewallTask(taskType, payload, description)
             {
                 Completion = completion
             });

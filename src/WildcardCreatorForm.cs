@@ -14,6 +14,7 @@ namespace MinimalFirewall
 
 
         public WildcardRule NewRule { get; private set; } = new();
+        private DateTimeOffset? _originalIgnoreUntil;
 
         protected override void OnLoad(EventArgs e)
         {
@@ -129,6 +130,8 @@ namespace MinimalFirewall
             protocolComboBox.Invalidate();
 
             directionCombo.SelectedIndex = 0; // Default to first item
+            ignoreDurationCombo.Items.AddRange(IgnoreDurationOptions.Choices.Select(option => option.Label).ToArray());
+            ignoreDurationCombo.SelectedIndex = 0;
             protocolComboBox.Items.Clear();
             protocolComboBox.Items.AddRange(new object[] { "Any", "TCP", "UDP" });
             protocolComboBox.SelectedItem = "Any";
@@ -160,7 +163,17 @@ namespace MinimalFirewall
             folderPathTextBox.Text = rule.FolderPath;
             exeNameTextBox.Text = rule.ExeName;
 
-            if (rule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase))
+            if (rule.IsIgnore)
+            {
+                _originalIgnoreUntil = rule.IgnoreUntil;
+                if (_originalIgnoreUntil > DateTimeOffset.UtcNow)
+                {
+                    int index = ignoreDurationCombo.Items.Add("Keep current expiry");
+                    ignoreDurationCombo.SelectedIndex = index;
+                }
+                ignoreRadio.Checked = true;
+            }
+            else if (rule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase))
             {
                 allowRadio.Checked = true;
             }
@@ -192,6 +205,20 @@ namespace MinimalFirewall
             localPortsTextBox.Text = rule.LocalPorts;
             remotePortsTextBox.Text = rule.RemotePorts;
             remoteAddressTextBox.Text = rule.RemoteAddresses;
+        }
+
+        private void ignoreRadio_CheckedChanged(object sender, EventArgs e)
+        {
+            bool ignore = ignoreRadio.Checked;
+            directionCombo.Visible = !ignore;
+            ignoreDurationCombo.Visible = ignore;
+            if (ignore && advancedGroupBox.Visible)
+            {
+                advancedButton_Click(advancedButton, EventArgs.Empty);
+            }
+
+            advancedButton.Enabled = !ignore;
+            actionGroupBox.Text = ignore ? "Action (ignore notifications)" : "Action";
         }
 
         private void browseButton_Click(object sender, EventArgs e)
@@ -228,19 +255,19 @@ namespace MinimalFirewall
                 return;
             }
 
-            if (!ValidationUtility.ValidatePortString(localPortsTextBox.Text, out string localPortError))
+            if (!ignoreRadio.Checked && !ValidationUtility.ValidatePortString(localPortsTextBox.Text, out string localPortError))
             {
                 errorProvider1.SetError(localPortsTextBox, localPortError);
                 return;
             }
 
-            if (!ValidationUtility.ValidatePortString(remotePortsTextBox.Text, out string remotePortError))
+            if (!ignoreRadio.Checked && !ValidationUtility.ValidatePortString(remotePortsTextBox.Text, out string remotePortError))
             {
                 errorProvider1.SetError(remotePortsTextBox, remotePortError);
                 return;
             }
 
-            if (!ValidationUtility.ValidateAddressString(remoteAddressTextBox.Text, out string remoteAddressError))
+            if (!ignoreRadio.Checked && !ValidationUtility.ValidateAddressString(remoteAddressTextBox.Text, out string remoteAddressError))
             {
                 errorProvider1.SetError(remoteAddressTextBox, remoteAddressError);
                 return;
@@ -255,6 +282,17 @@ namespace MinimalFirewall
                 string.IsNullOrWhiteSpace(exeNameTextBox.Text)
                     ? "*"
                     : exeNameTextBox.Text.Trim();
+
+            if (ignoreRadio.Checked)
+            {
+                int index = ignoreDurationCombo.SelectedIndex;
+                NewRule.Action = WildcardRule.IgnoreAction;
+                NewRule.IgnoreUntil = index == IgnoreDurationOptions.Choices.Length
+                    ? _originalIgnoreUntil
+                    : DateTimeOffset.UtcNow.Add(IgnoreDurationOptions.Choices[index].Duration);
+                DialogResult = DialogResult.OK;
+                return;
+            }
 
             string action = allowRadio.Checked ? "Allow" : "Block";
             string direction = directionCombo.Text;

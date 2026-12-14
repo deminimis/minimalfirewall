@@ -535,7 +535,10 @@ namespace MinimalFirewall
                 bool applied = await _viewModel.CreateWildcardRuleAsync(pending, wildcardDialog.NewRule);
                 if (!applied && !IsDisposed)
                 {
-                    MessageBox.Show(FindForm(), "Windows Firewall could not apply the wildcard rule.",
+                    string message = wildcardDialog.NewRule.IsIgnore
+                        ? "Could not save the wildcard Ignore rule."
+                        : "Windows Firewall could not apply the wildcard rule.";
+                    MessageBox.Show(FindForm(), message,
                         "Wildcard rule not applied", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }

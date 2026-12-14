@@ -38,6 +38,7 @@ namespace MinimalFirewall
         private readonly Action<string> _logAction;
 
         private readonly ConcurrentDictionary<string, DateTime> _snoozedApps = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, DateTime> _ignoredApps = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, bool> _pendingNotifications = new(StringComparer.OrdinalIgnoreCase);
 
         private EventLogWatcher? _eventWatcher;
@@ -359,6 +360,12 @@ namespace MinimalFirewall
                 else if (await CheckAutoAllowTrustedAsync(appPath, direction))
                 {
                     _logAction($"[EventListener] Suppressed popup: Auto-allowed trusted publisher for {appPath}");
+                    ClearPendingNotification(appPath, direction);
+                    return;
+                }
+
+                if (ShouldIgnoreNotification(appPath))
+                {
                     ClearPendingNotification(appPath, direction);
                     return;
                 }
@@ -716,9 +723,26 @@ namespace MinimalFirewall
                 : DateTime.UtcNow.Add(duration);
         }
 
+        internal void IgnoreNotificationsForApp(string appPath, TimeSpan duration)
+        {
+            if (string.IsNullOrWhiteSpace(appPath) || duration <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            DateTime deadline = duration == TimeSpan.MaxValue
+                ? DateTime.MaxValue
+                : DateTime.UtcNow.Add(duration);
+            _ignoredApps.AddOrUpdate(appPath, deadline, (_, existing) => existing > deadline ? existing : deadline);
+        }
+
+        internal bool ShouldIgnoreNotification(string appPath) =>
+            HasActiveSnooze(_ignoredApps, appPath) || _wildcardRuleService.ShouldIgnoreNotification(appPath);
+
         public void ClearAllSnoozes()
         {
             _snoozedApps.Clear();
+            _ignoredApps.Clear();
             _logAction("[EventListener] Cleared all snoozes.");
         }
 
@@ -729,17 +753,27 @@ namespace MinimalFirewall
                 return false;
             }
 
-            if (_snoozedApps.TryGetValue(appPath, out DateTime snoozeUntil))
+            return !HasActiveSnooze(_snoozedApps, appPath) &&
+                !HasActiveSnooze(_ignoredApps, appPath) &&
+                _isLockdownEnabled();
+        }
+
+        private static bool HasActiveSnooze(ConcurrentDictionary<string, DateTime> snoozes, string appPath)
+        {
+            while (snoozes.TryGetValue(appPath, out DateTime snoozeUntil))
             {
                 if (DateTime.UtcNow < snoozeUntil)
                 {
-                    return false;
+                    return true;
                 }
 
-                _snoozedApps.TryRemove(appPath, out _);
+                if (snoozes.TryRemove(new KeyValuePair<string, DateTime>(appPath, snoozeUntil)))
+                {
+                    break;
+                }
             }
 
-            return _isLockdownEnabled();
+            return false;
         }
 
         private static string ParseDirectionFromCode(int directionCode)

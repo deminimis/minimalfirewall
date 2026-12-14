@@ -685,7 +685,7 @@ namespace MinimalFirewall
 
         public void DeleteRulesForWildcard(WildcardRule wildcard)
         {
-            if (wildcard == null)
+            if (wildcard == null || wildcard.IsIgnore)
             {
                 return;
             }
@@ -1310,7 +1310,10 @@ namespace MinimalFirewall
                 activityLogger.LogDebug($"[Warning] Attempted to trust publisher for '{pending.AppPath}', but no publisher information could be extracted.");
             }
 
-            eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            if (decision != "Ignore")
+            {
+                eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            }
             switch (decision)
             {
                 case "Allow":
@@ -1340,7 +1343,8 @@ namespace MinimalFirewall
 
                 case "Ignore":
                     var ignoreDuration = duration > TimeSpan.Zero ? duration : longSnoozeDuration;
-                    eventListenerService.SnoozeNotificationsForApp(pending.AppPath, ignoreDuration);
+                    eventListenerService.IgnoreNotificationsForApp(pending.AppPath, ignoreDuration);
+                    eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                     activityLogger.LogDebug($"Ignored Connection for {ignoreDuration}: {pending.Direction} for {pending.AppPath}");
                     break;
             }
@@ -2035,9 +2039,11 @@ namespace MinimalFirewall
 
         public void UpdateWildcardRule(WildcardRule oldRule, WildcardRule newRule)
         {
-            _wildcardRuleService.UpdateRule(oldRule, newRule);
-            DeleteRulesForWildcard(oldRule);
-            activityLogger.LogChange("Wildcard Rule Updated", newRule.FolderPath);
+            if (_wildcardRuleService.UpdateRule(oldRule, newRule))
+            {
+                DeleteRulesForWildcard(oldRule);
+                activityLogger.LogChange("Wildcard Rule Updated", newRule.FolderPath);
+            }
         }
 
         public void RemoveWildcardRule(WildcardRule rule)
@@ -2059,6 +2065,7 @@ namespace MinimalFirewall
             WildcardRule rule)
         {
             if (rule == null ||
+                rule.IsIgnore ||
                 string.IsNullOrWhiteSpace(appPath) ||
                 !ParseActionString(
                     rule.Action,

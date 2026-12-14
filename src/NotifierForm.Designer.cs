@@ -52,7 +52,7 @@ namespace MinimalFirewall
             allowButton = new DarkModeForms.ThemedButton { Name = "allowButton", Text = "Allow" };
             tempAllowButton = new DarkModeForms.ThemedButton { Name = "tempAllowButton", Text = "Allow temporarily " + (char)0x25BE };
             blockButton = new DarkModeForms.ThemedButton { Name = "blockButton", Text = "Block" };
-            ignoreButton = new DarkModeForms.ThemedButton { Name = "ignoreButton", Text = "Ignore" };
+            ignoreButton = new DarkModeForms.ThemedButton { Name = "ignoreButton", Text = "Ignore " + (char)0x25BE };
             searchOnlineButton = new LinkLabel { Name = "searchOnlineButton", Text = "Search online", AutoSize = true, Margin = new Padding(0, 0, 16, 0) };
             copyDetailsButton = new LinkLabel { Name = "copyDetailsButton", Text = "Copy details", AutoSize = true, Margin = new Padding(0, 0, 16, 0) };
             createWildcardButton = new LinkLabel { Name = "createWildcardButton", Text = "Create wildcard rule...", AutoSize = true, Margin = Padding.Empty };

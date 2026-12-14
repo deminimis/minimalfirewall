@@ -16,7 +16,7 @@ namespace MinimalFirewall
     public partial class NotifierForm : Form
     {
         // Enums and Properties
-        public enum NotifierResult { Ignore, Allow, Block, TemporaryAllow, CreateWildcard, AllowLocalNetwork }
+        public enum NotifierResult { Ignore, Allow, Block, TemporaryAllow, CreateWildcard, AllowLocalNetwork, Dismiss }
 
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public NotifierResult Result { get; set; } = NotifierResult.Ignore;
@@ -28,7 +28,7 @@ namespace MinimalFirewall
         // Every alert carries the app name and icon so users can tell it apart from a look-alike window.
         private const string AppTitlePrefix = "Minimal Firewall - ";
         private static readonly Icon? AppIcon = LoadAppIcon();
-        private ContextMenuStrip? _ignoreMenu;
+        private ContextMenuStrip _ignoreMenu = null!;
 
 
         // Settings file > window position
@@ -109,6 +109,7 @@ namespace MinimalFirewall
             ShowDetails(string.IsNullOrEmpty(rule.ApplicationName) ? [("Rule name", rule.Name)] : [("Path", rule.ApplicationName)]);
 
             AcceptButton = ignoreButton;
+            SetupIgnoreMenu();
 
             tempAllowButton?.Visible = false;
             createWildcardButton?.Visible = false;
@@ -403,14 +404,20 @@ namespace MinimalFirewall
             tempAllowContextMenu.Items.Add("For 8 hours").Click += (s, e) => SetTemporaryAllow(TimeSpan.FromHours(8));
         }
 
-        // Connection popups only: ignore for a chosen time instead of the default 2 minutes.
-        // The snooze stays in memory, so "until restart" ends when Minimal Firewall exits.
         private void SetupIgnoreMenu()
         {
             _ignoreMenu = new ContextMenuStrip(components);
-            _ignoreMenu.Items.Add("For 2 minutes").Click += (_, _) => SetIgnore(TimeSpan.FromMinutes(2));
-            _ignoreMenu.Items.Add("For 1 hour").Click += (_, _) => SetIgnore(TimeSpan.FromHours(1));
-            _ignoreMenu.Items.Add("For 8 hours").Click += (_, _) => SetIgnore(TimeSpan.FromHours(8));
+            if (RuleChange != null)
+            {
+                _ignoreMenu.Items.Add("Dismiss this alert").Click += (_, _) => SetIgnore(TimeSpan.Zero);
+                _ignoreMenu.Items.Add(new ToolStripSeparator());
+            }
+
+            foreach (var (label, duration) in IgnoreDurationOptions.Choices)
+            {
+                _ignoreMenu.Items.Add(label).Click += (_, _) => SetIgnore(duration);
+            }
+
             _ignoreMenu.Items.Add("Until Minimal Firewall restarts").Click += (_, _) => SetIgnore(TimeSpan.MaxValue);
         }
 
@@ -462,15 +469,7 @@ namespace MinimalFirewall
 
         private void IgnoreButton_Click(object sender, EventArgs e)
         {
-            if (_ignoreMenu != null)
-            {
-                _ignoreMenu.Show(ignoreButton, new Point(0, ignoreButton.Height));
-                return;
-            }
-
-            Result = NotifierResult.Ignore;
-            DialogResult = DialogResult.Cancel;
-            Close();
+            _ignoreMenu.Show(ignoreButton, new Point(0, ignoreButton.Height));
         }
 
         private void TempAllowButton_Click(object sender, EventArgs e)

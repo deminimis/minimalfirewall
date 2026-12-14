@@ -50,7 +50,7 @@ namespace MinimalFirewall
         public event Action? SystemChangesUpdated;
         public event Action<PendingConnectionViewModel>? PopupRequired;
         public event Action<FirewallRuleChange>? RulePopupRequired;
-        public event Action<PendingConnectionViewModel>? DashboardActionProcessed;
+        public event Action<PendingConnectionViewModel, bool>? DashboardActionProcessed;
         public event Action<string>? StatusTextChanged;
 
         public MainViewModel(
@@ -452,7 +452,7 @@ namespace MinimalFirewall
                 AddRuleAndRefresh(newAggregatedRule);
             }
 
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, false);
         }
 
         public bool ToggleLockdownMode()
@@ -492,7 +492,7 @@ namespace MinimalFirewall
             var payload = new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, Duration = duration };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing Temp: {pending.FileName}"));
             PendingConnections.Remove(pending);
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, false);
         }
 
         public async Task ScanForSystemChangesAsync(CancellationToken token, IProgress<int>? progress = null)
@@ -865,6 +865,12 @@ namespace MinimalFirewall
                     ReportedBlockedAttempts.Add(pending);
                 }
 
+                if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
+                {
+                    _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                    return;
+                }
+
                 bool alreadyPending = PendingConnections.Any(existing =>
                     existing.AppPath.Equals(
                         pending.AppPath,
@@ -933,13 +939,26 @@ namespace MinimalFirewall
             var newAggregatedRule = CreateAggregatedRuleFromAdvancedRule(vm);
             AddRuleAndRefresh(newAggregatedRule);
 
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, false);
         }
 
         public async Task<bool> CreateWildcardRuleAsync(
             PendingConnectionViewModel pending,
             WildcardRule newRule)
         {
+            if (newRule.IsIgnore)
+            {
+                if (!await _backgroundTaskService.AddWildcardRuleAsync(newRule))
+                {
+                    return false;
+                }
+
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                PendingConnections.Remove(pending);
+                DashboardActionProcessed?.Invoke(pending, true);
+                return true;
+            }
+
             _backgroundTaskService.EnqueueTask(
                 new FirewallTask(
                     FirewallTaskType.AddWildcardRule,
@@ -966,7 +985,7 @@ namespace MinimalFirewall
             _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(10));
             _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
             PendingConnections.Remove(pending);
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, false);
             return true;
         }
 

@@ -19,8 +19,13 @@ namespace MinimalFirewall
         private Dictionary<WildcardRule, (Regex? FolderRegex, Regex? ExeRegex)> _regexCache = [];
 
         public WildcardRuleService()
+            : this(ConfigPathManager.GetConfigPath("wildcard_rules.json"))
         {
-            _configPath = ConfigPathManager.GetConfigPath("wildcard_rules.json");
+        }
+
+        internal WildcardRuleService(string configPath)
+        {
+            _configPath = configPath;
             LoadRules();
         }
 
@@ -44,8 +49,17 @@ namespace MinimalFirewall
             _lock.EnterWriteLock();
             try
             {
-                if (_rules.Any(existing => RulesEqual(existing, rule)))
+                var existing = _rules.FirstOrDefault(existing => RulesEqual(existing, rule));
+                if (existing != null)
                 {
+                    if (rule.IsIgnore && rule.IgnoreUntil is { } deadline &&
+                        (existing.IgnoreUntil == null || deadline > existing.IgnoreUntil))
+                    {
+                        _rules[_rules.IndexOf(existing)] = rule;
+                        _regexCache.Remove(existing);
+                        UpdateCacheForRule(rule);
+                        SaveRules();
+                    }
                     return;
                 }
 
@@ -59,7 +73,7 @@ namespace MinimalFirewall
             }
         }
 
-        public void UpdateRule(
+        public bool UpdateRule(
             WildcardRule oldRule,
             WildcardRule newRule)
         {
@@ -75,14 +89,14 @@ namespace MinimalFirewall
 
                 if (storedRule == null)
                 {
-                    return;
+                    return false;
                 }
 
                 if (_rules.Any(rule =>
                         !ReferenceEquals(rule, storedRule) &&
                         RulesEqual(rule, newRule)))
                 {
-                    return;
+                    return false;
                 }
 
                 int index = _rules.IndexOf(storedRule);
@@ -91,6 +105,7 @@ namespace MinimalFirewall
                 _rules[index] = newRule;
                 UpdateCacheForRule(newRule);
                 SaveRules();
+                return true;
             }
             finally
             {
@@ -332,26 +347,40 @@ namespace MinimalFirewall
                 && (path[root.Length] == '\\' || path[root.Length] == '/');
         }
 
-        public WildcardRule? Match(string path)
+        public WildcardRule? Match(string path) => Match(path, ignoreOnly: false);
+
+        internal bool ShouldIgnoreNotification(string path) => Match(path, ignoreOnly: true) != null;
+
+        private WildcardRule? Match(string path, bool ignoreOnly)
         {
             if (string.IsNullOrEmpty(path))
             {
                 return null;
             }
 
-            string normalizedPath = PathResolver.NormalizePath(path);
-            string fileName = Path.GetFileName(normalizedPath);
-
+            // Preserve the regular rule lookup's path resolution outside the lock. Notification
+            // lookups can skip path resolution altogether when there are no active Ignore rules.
+            string? normalizedPath = ignoreOnly ? null : PathResolver.NormalizePath(path);
+            string? fileName = Path.GetFileName(normalizedPath);
             _lock.EnterReadLock();
             try
             {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
                 foreach (var rule in _rules)
                 {
+                    if (rule.IsIgnore != ignoreOnly ||
+                        (ignoreOnly && (rule.IgnoreUntil == null || rule.IgnoreUntil <= now)))
+                    {
+                        continue;
+                    }
+
                     if (!_regexCache.TryGetValue(rule, out var regexes))
                     {
                         continue;
                     }
 
+                    normalizedPath ??= PathResolver.NormalizePath(path);
+                    fileName ??= Path.GetFileName(normalizedPath);
                     string expandedFolderPath = PathResolver.NormalizePath(rule.FolderPath);
                     bool isFolderMatch = false;
 
