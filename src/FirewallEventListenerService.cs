@@ -452,7 +452,7 @@ namespace MinimalFirewall
             }
 
             // Strucural filtering
-            if (!path.Contains('\\') && !path.Equals("System", StringComparison.OrdinalIgnoreCase))
+            if (!path.Contains('\\') && !PathResolver.IsSystemApplication(path))
             {
                 return false;
             }
@@ -628,19 +628,19 @@ namespace MinimalFirewall
             return false;
         }
 
+        internal static bool IsSystemProcessId(string processId)
+        {
+            // Event 5157 can represent the process ID as a decimal or hexadecimal pointer.
+            bool hexPid = processId.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+            return uint.TryParse(hexPid ? processId.AsSpan(2) : processId.AsSpan(),
+                hexPid ? NumberStyles.AllowHexSpecifier : NumberStyles.None,
+                CultureInfo.InvariantCulture, out uint pid) && pid == 4;
+        }
+
         private static bool IsSystemIcmpv6ToAllNodes(
             string application, string processId, string protocol, string sourceIp, string destinationIp)
         {
-            if (protocol != "58" || !application.Equals("System", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            // Event 5157 can represent the process ID as a decimal or hexadecimal pointer.
-            bool hexPid = processId.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
-            if (!uint.TryParse(hexPid ? processId.AsSpan(2) : processId.AsSpan(),
-                    hexPid ? NumberStyles.AllowHexSpecifier : NumberStyles.None,
-                    CultureInfo.InvariantCulture, out uint pid) || pid != 4)
+            if (protocol != "58" || !PathResolver.IsSystemApplication(application) || !IsSystemProcessId(processId))
             {
                 return false;
             }
