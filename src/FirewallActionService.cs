@@ -1302,19 +1302,10 @@ namespace MinimalFirewall
                 // snooze would hide unrelated peers and protocols, even on failure.
                 try
                 {
-                    var rule = SystemIcmpv6Rule.Create(pending, decision);
-                    bool temporary = decision == "TemporaryAllow";
-                    // Validate the timer interval before adding a temporary allow rule.
-                    if (temporary && (duration.TotalMilliseconds < 1 || duration.TotalMilliseconds > uint.MaxValue - 1))
-                        throw new InvalidOperationException("Invalid temporary rule duration.");
-
                     // Bypass executable validation and general rule replacement for this one pair.
-                    CreateSingleAdvancedRule(rule, rule.InterfaceTypes, rule.IcmpTypesAndCodes, requireExactRule: true);
-                    if (temporary)
-                    {
-                        _temporaryRuleManager.Add(rule.Name, DateTime.UtcNow.Add(duration));
-                        SetupRuleTimer(rule.Name, duration);
-                    }
+                    SystemIcmpv6Rule.Apply(pending, decision, duration,
+                        rule => CreateSingleAdvancedRule(rule, rule.InterfaceTypes, rule.IcmpTypesAndCodes, requireExactRule: true),
+                        _temporaryRuleManager, SetupRuleTimer, name => FirewallRuleService.DeleteRulesByName([name]));
                     _dataService.InvalidateRuleCache();
                 }
                 catch (Exception ex)
@@ -1448,6 +1439,7 @@ namespace MinimalFirewall
                         ruleRemoved = true;
 
                         _temporaryRuleManager.Remove(ruleName);
+                        _dataService.InvalidateRuleCache();
 
                         activityLogger.LogDebug(
                             $"Temporary rule {ruleName} expired and was removed.");
@@ -1464,19 +1456,10 @@ namespace MinimalFirewall
                     }
                     finally
                     {
-                        if (_temporaryRuleTimers.TryGetValue(
-                                ruleName,
-                                out var registeredTimer) &&
-                            ReferenceEquals(registeredTimer, newTimer) &&
-                            _temporaryRuleTimers.TryRemove(
-                                ruleName,
-                                out var removedTimer))
+                        if (newTimer != null)
                         {
-                            removedTimer.Dispose();
-                        }
-                        else
-                        {
-                            newTimer?.Dispose();
+                            _temporaryRuleTimers.TryRemove(new KeyValuePair<string, System.Threading.Timer>(ruleName, newTimer));
+                            newTimer.Dispose();
                         }
 
                         if (!ruleRemoved)
@@ -1488,17 +1471,28 @@ namespace MinimalFirewall
                     }
                 },
                 null,
-                duration,
+                Timeout.InfiniteTimeSpan,
                 Timeout.InfiniteTimeSpan);
 
-            _temporaryRuleTimers.AddOrUpdate(
-                ruleName,
-                newTimer,
-                (_, previousTimer) =>
-                {
-                    previousTimer.Dispose();
-                    return newTimer;
-                });
+            try
+            {
+                _temporaryRuleTimers.AddOrUpdate(
+                    ruleName,
+                    newTimer,
+                    (_, previousTimer) =>
+                    {
+                        previousTimer.Dispose();
+                        return newTimer;
+                    });
+                if (!newTimer.Change(duration, Timeout.InfiniteTimeSpan))
+                    throw new InvalidOperationException($"Could not start timer for temporary firewall rule '{ruleName}'.");
+            }
+            catch
+            {
+                _temporaryRuleTimers.TryRemove(new KeyValuePair<string, System.Threading.Timer>(ruleName, newTimer));
+                newTimer.Dispose();
+                throw;
+            }
         }
 
         private void CreateTemporaryAllowRule(string appPath, string serviceName, string direction, TimeSpan duration)

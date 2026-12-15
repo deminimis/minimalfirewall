@@ -14,12 +14,9 @@ internal static class ConnectionEventChecks
 
         var log = new List<string>();
         var notifications = new List<PendingConnectionViewModel>();
-        // Feed XML directly without starting the Security watcher or changing audit policy.
-        var listener = new FirewallEventListenerService(data, wildcardRules, () => true, log.Add, new AppSettings(), null!);
-        listener.PendingConnectionDetected += notifications.Add;
-        var processEvent = typeof(FirewallEventListenerService)
-            .GetMethod("ProcessFirewallBlockEventAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .CreateDelegate<Func<string, int?, Task>>(listener);
+        var processEventMethod = typeof(FirewallEventListenerService)
+            .GetMethod("ProcessFirewallBlockEventAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var settings = new AppSettings();
 
         await Check("Reported System event", shouldNotify: false, pid: "4");
         await Check("Scoped and expanded IPv6 addresses", shouldNotify: false,
@@ -50,31 +47,15 @@ internal static class ConnectionEventChecks
         Assert(details.Contains(("Remote", peer)) && details.Contains(("Local", local)),
             "System alerts must show both endpoints without a fictitious port.");
 
-        foreach (string decision in new[] { "Allow", "Block", "TemporaryAllow" })
+        string expiryPath = Path.Combine(AppContext.BaseDirectory, $"connection-event-expiry-{Guid.NewGuid():N}.json");
+        try
         {
-            var rule = SystemIcmpv6Rule.Create(pending, decision);
-            Assert(rule.ApplicationName == "System" && rule.IsEnabled &&
-                rule.Direction == Directions.Incoming && rule.Protocol == 58 &&
-                rule.RemoteAddresses == peer && rule.LocalAddresses == local &&
-                rule.IcmpTypesAndCodes == "*" && rule.LocalPorts == "" && rule.RemotePorts == "" &&
-                rule.Status == (decision == "Block" ? "Block" : "Allow"),
-                $"{decision} must cover just the incoming ICMPv6 address pair.");
-            var repeat = SystemIcmpv6Rule.Create(pending, decision);
-            Assert((repeat.Name != rule.Name) == (decision == "TemporaryAllow"),
-                "Only temporary decisions should have unique timer keys.");
-
-            // Windows can return an individual IPv6 address as a single-address range.
-            rule.RemoteAddresses = $"{peer}-{peer}";
-            rule.LocalAddresses = $"{local}-{local}";
-            cache.Set("EventMatchRulesList", new List<AdvancedRuleViewModel> { rule }, TimeSpan.FromMinutes(1));
-            Assert(await data.CheckfirewallRulestatusAsync(pending) ==
-                (decision == "Block" ? firewallRulestatus.MfwBlock : firewallRulestatus.MfwAllow),
-                $"The matching rule must retain the {decision} decision.");
-            await Check("Same pair after " + decision, false, source: peer, destination: local, rule: rule);
-            await Check("Different peer", true, source: "2001:db8::3", destination: local, rule: rule);
-            await Check("Different local address", true, source: peer, destination: "2001:db8::4", rule: rule);
-            await Check("Other protocol", true, source: peer, destination: local, protocol: "17", rule: rule);
-            await Check("Reverse direction", true, direction: "%%14593", source: local, destination: peer, rule: rule);
+            await CheckScopedDecisions(new TemporaryRuleManager(expiryPath));
+            CheckTemporaryFailures(pending, expiryPath);
+        }
+        finally
+        {
+            File.Delete(expiryPath);
         }
 
         pending.ProcessId = "0x00000004";
@@ -104,16 +85,60 @@ internal static class ConnectionEventChecks
         Assert(!SystemIcmpv6Rule.AppliesTo(pending), "Outgoing decisions must stay on their existing path.");
         Console.WriteLine("Blocked-connection notification and System ICMPv6 decision checks passed.");
 
-        static void Assert(bool condition, string message)
-        {
-            if (!condition) throw new InvalidOperationException(message);
-        }
-
         static void MustReject(PendingConnectionViewModel invalid)
         {
             try { SystemIcmpv6Rule.Create(invalid, "Allow"); }
             catch (InvalidOperationException) { return; }
             throw new InvalidOperationException("An unsafe System rule was accepted.");
+        }
+
+        async Task CheckScopedDecisions(TemporaryRuleManager temporaryRules)
+        {
+            foreach (string decision in new[] { "Allow", "Block", "TemporaryAllow" })
+            {
+                bool temporary = decision == "TemporaryAllow";
+                var duration = TimeSpan.FromMinutes(2);
+                var writtenRules = new List<AdvancedRuleViewModel>();
+                string? timerName = null;
+                SystemIcmpv6Rule.Apply(pending, decision, duration, writtenRules.Add, temporaryRules,
+                    (name, remaining) =>
+                    {
+                        timerName = name;
+                        Assert(remaining > TimeSpan.Zero && remaining <= duration &&
+                            new TemporaryRuleManager(expiryPath).GetActiveRules().ContainsKey(name),
+                            "Temporary Allow must persist its expiry and start the timer for the remaining duration.");
+                    },
+                    _ => throw new InvalidOperationException("A successful decision must leave the new rule in place."));
+
+                var rule = writtenRules.Single();
+                Assert(timerName == (temporary ? rule.Name : null), "Only Temporary Allow should start a timer.");
+                Assert(rule.ApplicationName == "System" && rule.IsEnabled &&
+                    rule.Direction == Directions.Incoming && rule.Protocol == 58 &&
+                    rule.RemoteAddresses == peer && rule.LocalAddresses == local &&
+                    rule.IcmpTypesAndCodes == "*" && rule.LocalPorts == "" && rule.RemotePorts == "" &&
+                    rule.Status == (decision == "Block" ? "Block" : "Allow"),
+                    $"{decision} must cover just the incoming ICMPv6 address pair.");
+                var repeat = SystemIcmpv6Rule.Create(pending, decision);
+                Assert((repeat.Name != rule.Name) == temporary, "Only temporary decisions should have unique timer keys.");
+
+                // Windows can return an individual IPv6 address as a single-address range.
+                rule.RemoteAddresses = $"{peer}-{peer}";
+                rule.LocalAddresses = $"{local}-{local}";
+                cache.Set("EventMatchRulesList", new List<AdvancedRuleViewModel> { rule }, TimeSpan.FromMinutes(1));
+                Assert(await data.CheckfirewallRulestatusAsync(pending) ==
+                    (decision == "Block" ? firewallRulestatus.MfwBlock : firewallRulestatus.MfwAllow),
+                    $"The matching rule must retain the {decision} decision.");
+                await Check("Same pair after " + decision, false, source: peer, destination: local, rule: rule, destPort: "128");
+                await Check("Different peer", true, source: "2001:db8::3", destination: local, rule: rule);
+                await Check("Different local address", true, source: peer, destination: "2001:db8::4", rule: rule);
+                await Check("Other protocol", true, source: peer, destination: local, protocol: "17", rule: rule);
+                await Check("Reverse direction", true, direction: "%%14593", source: local, destination: peer, rule: rule);
+                if (temporary)
+                {
+                    temporaryRules.Remove(rule.Name);
+                    await Check("Same pair after Temporary Allow expires", true, source: peer, destination: local);
+                }
+            }
         }
 
         async Task Check(string name, bool shouldNotify, string app = "System", string pid = "0x4",
@@ -126,6 +151,10 @@ internal static class ConnectionEventChecks
             cache.Set("EventMatchRulesList", rules, TimeSpan.FromMinutes(1));
             log.Clear();
             notifications.Clear();
+            // Replay with fresh pending and snooze state, without starting the Security watcher.
+            using var listener = new FirewallEventListenerService(data, wildcardRules, () => true, log.Add, settings, null!);
+            listener.PendingConnectionDetected += notifications.Add;
+            var processEvent = processEventMethod.CreateDelegate<Func<string, int?, Task>>(listener);
             await processEvent($"""
                 <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
                   <System><EventID>5157</EventID></System>
@@ -149,11 +178,48 @@ internal static class ConnectionEventChecks
                 throw new InvalidOperationException($"{name}: expected {(shouldNotify ? "one notification" : "no notification")}. " +
                     string.Join(Environment.NewLine, log));
             }
-
-            foreach (var pending in notifications)
-            {
-                listener.ClearPendingNotification(pending.AppPath, pending.Direction);
-            }
         }
+    }
+
+    private static void CheckTemporaryFailures(PendingConnectionViewModel pending, string expiryPath)
+    {
+        var duration = TimeSpan.FromMinutes(2);
+        var unwritableStore = new TemporaryRuleManager(Path.Combine(expiryPath, "expiry.json"));
+        ExpectFailure<IOException>(() => SystemIcmpv6Rule.Apply(pending, "TemporaryAllow", duration,
+            _ => throw new InvalidOperationException("A failed expiry write must prevent firewall rule creation."),
+            unwritableStore,
+            (_, _) => throw new InvalidOperationException("A failed expiry write must prevent timer setup."),
+            _ => throw new InvalidOperationException("No firewall rule was written.")));
+        Assert(unwritableStore.GetActiveRules().Count == 0, "A failed expiry write must leave no in-memory registration.");
+
+        var temporaryRules = new TemporaryRuleManager(expiryPath);
+        var firewallRules = new HashSet<string> { "Existing System rule" };
+        var timerFailure = new IOException("Injected timer failure.");
+        var error = ExpectFailure<IOException>(() => SystemIcmpv6Rule.Apply(pending, "TemporaryAllow", duration,
+            rule => firewallRules.Add(rule.Name), temporaryRules, (_, _) => throw timerFailure,
+            name => Assert(firewallRules.Remove(name), "Rollback must delete the temporary rule it just wrote.")));
+        Assert(ReferenceEquals(error, timerFailure) && firewallRules.SetEquals(["Existing System rule"]) &&
+            temporaryRules.GetActiveRules().Count == 0 && new TemporaryRuleManager(expiryPath).GetActiveRules().Count == 0,
+            "Timer failure must report the original error and remove the new rule and saved expiry.");
+
+        string? remainingRule = null;
+        var rollbackFailure = new UnauthorizedAccessException("Injected rollback failure.");
+        var combined = ExpectFailure<AggregateException>(() => SystemIcmpv6Rule.Apply(pending, "TemporaryAllow", duration,
+            rule => remainingRule = rule.Name, temporaryRules, (_, _) => throw timerFailure, _ => throw rollbackFailure));
+        Assert(combined.InnerExceptions.SequenceEqual([timerFailure, rollbackFailure]) && remainingRule != null &&
+            new TemporaryRuleManager(expiryPath).GetActiveRules().ContainsKey(remainingRule),
+            "When rollback fails, report both errors and keep the saved expiry for startup cleanup.");
+    }
+
+    private static T ExpectFailure<T>(Action action) where T : Exception
+    {
+        try { action(); }
+        catch (T error) { return error; }
+        throw new InvalidOperationException($"Expected {typeof(T).Name}.");
+    }
+
+    private static void Assert(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
     }
 }
