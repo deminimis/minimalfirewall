@@ -408,16 +408,19 @@ namespace MinimalFirewall
 
         public void ProcessDashboardAction(PendingConnectionViewModel pending, string decision, bool trustPublisher = false)
         {
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
-
-            // Release the lock 
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            bool systemIcmp = SystemIcmpv6Rule.AppliesTo(pending);
+            if (!systemIcmp)
+            {
+                _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            }
 
             var payload = new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, TrustPublisher = trustPublisher };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing: {decision} {pending.FileName}"));
             PendingConnections.Remove(pending);
 
-            if (decision == "Allow" || decision == "Block")
+            // A scoped System rule must not appear as a blanket program rule.
+            if (!systemIcmp && (decision == "Allow" || decision == "Block"))
             {
                 string action = $"{decision} ({pending.Direction})";
                 FirewallActionsService.ParseActionString(action, out Actions parsedAction, out Directions parsedDirection);
@@ -452,7 +455,8 @@ namespace MinimalFirewall
                 AddRuleAndRefresh(newAggregatedRule);
             }
 
-            DashboardActionProcessed?.Invoke(pending, false);
+            // Closing a matching popup must not enqueue a second, app-wide Ignore.
+            DashboardActionProcessed?.Invoke(pending, systemIcmp);
         }
 
         public bool ToggleLockdownMode()
@@ -486,13 +490,17 @@ namespace MinimalFirewall
 
         public void ProcessTemporaryDashboardAction(PendingConnectionViewModel pending, string decision, TimeSpan duration)
         {
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, duration);
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            bool systemIcmp = SystemIcmpv6Rule.AppliesTo(pending);
+            if (!systemIcmp)
+            {
+                _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, duration);
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            }
 
             var payload = new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, Duration = duration };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing Temp: {pending.FileName}"));
             PendingConnections.Remove(pending);
-            DashboardActionProcessed?.Invoke(pending, false);
+            DashboardActionProcessed?.Invoke(pending, systemIcmp);
         }
 
         public async Task ScanForSystemChangesAsync(CancellationToken token, IProgress<int>? progress = null)

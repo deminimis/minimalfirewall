@@ -22,6 +22,19 @@ internal static class PopupChecks
         Check(NotifierForm.BuildConnectionDetails(new PendingConnectionViewModel { AppPath = @"C:\Missing\app.exe" }).Single() == ("Path", @"C:\Missing\app.exe"),
             "Popup details must fall back to the path for a missing file.");
         CheckIgnoreOptions(sample);
+        using (var system = new NotifierForm(new PendingConnectionViewModel
+        {
+            AppPath = "System", Direction = "Incoming", Protocol = "58", ProcessId = "4",
+            RemoteAddress = "2001:db8:1111:2222:3333:4444:5555:6666", RemotePort = "0",
+            LocalAddress = "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff", LocalPort = "128"
+        }, true))
+        {
+            system.Show();
+            ValidateLayout(system);
+            Check(Descendants(system).Single(c => c.Name == "allowButton").ContextMenuStrip == null,
+                "The System decision must not offer to widen the address pair to the local subnet.");
+            Capture(system, "notification-system-icmpv6.png", Path.Combine(Environment.CurrentDirectory, "artifacts", "applications"));
+        }
         foreach (bool dark in new[] { false, true })
         {
             using var real = new NotifierForm(sample, dark);

@@ -149,7 +149,8 @@ namespace MinimalFirewall
             AcceptButton = ignoreButton;
 
             SetupTempAllowMenu();
-            SetupAllowMenu();
+            if (!SystemIcmpv6Rule.AppliesTo(pending))
+                SetupAllowMenu();
             SetupIgnoreMenu();
         }
 
@@ -192,8 +193,17 @@ namespace MinimalFirewall
             }
 
             Add("Service", pending.ServiceName);
-            Add("Remote", string.IsNullOrEmpty(pending.RemoteAddress) ? null
-                : $"{pending.RemoteAddress}{(string.IsNullOrEmpty(pending.RemotePort) ? "" : ":" + pending.RemotePort)} {pending.ProtocolDisplay}");
+            if (SystemIcmpv6Rule.AppliesTo(pending))
+            {
+                Add("Remote", pending.RemoteAddress);
+                Add("Local", pending.LocalAddress);
+                Add("Rule scope", "Incoming ICMPv6 between these addresses only (all types, codes and profiles)");
+            }
+            else
+            {
+                Add("Remote", string.IsNullOrEmpty(pending.RemoteAddress) ? null
+                    : $"{pending.RemoteAddress}{(string.IsNullOrEmpty(pending.RemotePort) ? "" : ":" + pending.RemotePort)} {pending.ProtocolDisplay}");
+            }
             Add("Parent", string.IsNullOrEmpty(pending.ParentProcessName) ? pending.ParentProcessId
                 : $"{pending.ParentProcessName} (PID {pending.ParentProcessId})");
             Add("User", pending.ProcessOwner);
