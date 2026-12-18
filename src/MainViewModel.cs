@@ -106,21 +106,69 @@ namespace MinimalFirewall
             AllAggregatedRules.Clear();
             ApplicationRules = [];
             VirtualRulesData.Clear();
+            _rulesLoaded = false;
             RulesListUpdated?.Invoke();
         }
 
-        public async Task RefreshRulesDataAsync(
-            CancellationToken token,
-            IProgress<int>? progress = null)
+        // True while the rule lists hold the Windows rules; WSL rows are merged only then.
+        private bool _rulesLoaded;
+
+        public async Task RefreshRulesDataAsync(CancellationToken token, IProgress<int>? progress = null)
+        {
+            ApplicationRules = [.. await _dataService.GetAllFirewallRulesAsync(token), .. GetWslRules()];
+            token.ThrowIfCancellationRequested();
+
+            // New list: the data service may return its cached list.
+            AllAggregatedRules = [.. await _dataService.GetAggregatedRulesAsync(token, progress), .. GetWslRules()];
+            _rulesLoaded = true;
+        }
+
+        public WslOpenSnitchBridge? WslBridge { get; set; }
+
+        // Replaces the WSL rows after the bridge reported a rule change.
+        public void MergeWslRules()
+        {
+            // Otherwise WSL rows alone would make unloaded lists look loaded (the bridge reports its
+            // rules at startup, before any tab loads the Windows rules); the next load adds them.
+            if (!_rulesLoaded) return;
+            AllAggregatedRules = [.. AllAggregatedRules.Where(r => !r.IsWsl), .. GetWslRules()];
+            ApplicationRules = [.. ApplicationRules.Where(r => !r.IsWsl), .. GetWslRules()];
+        }
+
+        private IEnumerable<AggregatedRuleViewModel> GetWslRules()
+        {
+            var bridge = WslBridge;
+            if (bridge == null) return [];
+
+            return bridge.GetRules().Select(r =>
+            {
+                bool isPath = r.Operand == "process.path";
+                return new AggregatedRuleViewModel
                 {
-                    ApplicationRules =
-                        await _dataService.GetAllFirewallRulesAsync(token);
-
-                    token.ThrowIfCancellationRequested();
-
-                    AllAggregatedRules =
-                        await _dataService.GetAggregatedRulesAsync(token, progress);
-                }
+                    Name = "WSL - " + (isPath ? Path.GetFileName(r.Data) : r.Name),
+                    ApplicationName = isPath ? bridge.ToWindowsPath(r.Data) : string.Empty,
+                    InboundStatus = "N/A",
+                    OutboundStatus = r.Action == "allow" ? Actions.Allow.ToString() : Actions.Block.ToString(),
+                    // The Applications view reads the single-rule fields.
+                    Status = r.Action == "allow" ? Actions.Allow.ToString() : Actions.Block.ToString(),
+                    Direction = Directions.Outgoing,
+                    IsEnabled = r.Enabled,
+                    Type = RuleType.Program,
+                    // Rules created from Minimal Firewall popups count as its own rules.
+                    Grouping = r.Name.StartsWith("mfw-", StringComparison.Ordinal) ? "OpenSnitch (WSL)" + MFWConstants.firewallRulesuffix : "OpenSnitch (WSL)",
+                    Profiles = "All",
+                    ProtocolName = "Any",
+                    LocalPorts = "Any",
+                    RemotePorts = "Any",
+                    LocalAddresses = "Any",
+                    RemoteAddresses = "Any",
+                    ServiceName = "N/A",
+                    Description = isPath ? $"OpenSnitch rule {r.Name}" : $"OpenSnitch rule {r.Name}: {r.Operand} {r.Data}",
+                    Attributes = $"WSL ({bridge.Distro})",
+                    WslRuleName = r.Name,
+                };
+            });
+        }
 
         public async Task RefreshLiveConnectionsAsync(CancellationToken token, IProgress<int>? progress = null)
         {
@@ -184,12 +232,46 @@ namespace MinimalFirewall
                 return viewModels;
             }, token);
 
+            var wslConnections = await GetWslConnectionsAsync(token);
+
             if (token.IsCancellationRequested)
             {
                 return;
             }
 
-            TrafficMonitorViewModel.ActiveConnections = new ObservableCollection<TcpConnectionViewModel>(vms);
+            TrafficMonitorViewModel.ActiveConnections = new ObservableCollection<TcpConnectionViewModel>([.. vms, .. wslConnections]);
+        }
+
+        // WSL 2 sockets live in the VM's Linux kernel, so the Windows tables never list them.
+        private async Task<List<TcpConnectionViewModel>> GetWslConnectionsAsync(CancellationToken token)
+        {
+            var bridge = WslBridge;
+            if (bridge == null) return [];
+
+            List<WslConnection> rows;
+            try
+            {
+                rows = await bridge.GetConnectionsAsync(token);
+            }
+            catch (OperationCanceledException)
+            {
+                return [];
+            }
+
+            string attributes = $"WSL ({bridge.Distro})";
+            return [.. rows.Select(r =>
+            {
+                bool known = r.ProcessPath.Length > 0;
+                bool isUdp = r.Protocol.StartsWith("udp", StringComparison.Ordinal);
+                var row = new Firewall.Traffic.TcpTrafficTracker.TcpTrafficRow(
+                    new System.Net.IPEndPoint(r.LocalAddress, r.LocalPort), new System.Net.IPEndPoint(r.RemoteAddress, r.RemotePort),
+                    r.ProcessId, isUdp ? 0 : WslOpenSnitchBridge.ToWindowsTcpState(r.State), isUdp);
+                // No inode: closing socket (TIME_WAIT). Inode without a distro process: WSL's own service
+                // outside the distro's PID namespace (DNS tunneling on 10.255.255.254:53, time sync on 323).
+                string name = known ? Path.GetFileName(r.ProcessPath) : r.HasSocketInode ? "(WSL system)" : "(no process)";
+                var info = (name, known ? bridge.ToWindowsPath(r.ProcessPath) : string.Empty, string.Empty);
+                return new TcpConnectionViewModel(row, info, _backgroundTaskService) { Attributes = attributes, WslUserId = r.UserId };
+            })];
         }
 
         private static (string Name, string Path, string ServiceName) ResolveProcessInfo(uint pid)
@@ -420,7 +502,7 @@ namespace MinimalFirewall
             PendingConnections.Remove(pending);
 
             // A scoped System rule must not appear as a blanket program rule.
-            if (!systemIcmp && (decision == "Allow" || decision == "Block"))
+            if (!systemIcmp && !pending.IsWsl && (decision == "Allow" || decision == "Block"))
             {
                 string action = $"{decision} ({pending.Direction})";
                 FirewallActionsService.ParseActionString(action, out Actions parsedAction, out Directions parsedDirection);
@@ -475,13 +557,23 @@ namespace MinimalFirewall
             {
                 _eventListenerService.Stop();
 
+                // Also close open and queued popups; opensnitchd still waits for an answer to its questions.
+                void dismissPending()
+                {
+                    foreach (var pending in PendingConnections.ToList())
+                    {
+                        AnswerWslWithoutLockdown(pending, lockedDown: false);
+                        PendingConnections.Remove(pending);
+                        DashboardActionProcessed?.Invoke(pending, true);
+                    }
+                }
                 if (_uiContext != null)
                 {
-                    _uiContext.Post(_ => PendingConnections.Clear(), null);
+                    _uiContext.Post(_ => dismissPending(), null);
                 }
                 else
                 {
-                    PendingConnections.Clear();
+                    dismissPending();
                 }
             }
 
@@ -669,6 +761,17 @@ namespace MinimalFirewall
 
         public void ApplyRuleChange(AggregatedRuleViewModel item, string action)
         {
+            if (item.IsWsl)
+            {
+                // OpenSnitch filters outbound connections only; the bridge refreshes the row.
+                FirewallActionsService.ParseActionString(action, out Actions wslAction, out Directions wslDirection);
+                if (wslDirection.HasFlag(Directions.Outgoing))
+                {
+                    WslBridge?.SetAction(item.WslRuleName, wslAction == Actions.Allow);
+                }
+                return;
+            }
+
             var firstRule = item.UnderlyingRules.FirstOrDefault();
             if (firstRule == null)
             {
@@ -736,7 +839,12 @@ namespace MinimalFirewall
             RulesListUpdated?.Invoke();
         }
 
-        
+        // OpenSnitch rules live in WSL: delete them through the bridge, not Windows Firewall.
+        public void DeleteWslRule(AggregatedRuleViewModel rule)
+        {
+            WslBridge?.Delete(rule.WslRuleName);
+            AllAggregatedRules.RemoveAll(r => r == rule);
+        }
 
         
 
@@ -844,6 +952,30 @@ namespace MinimalFirewall
             }
         }
 
+        public void AddWslPendingConnection(PendingConnectionViewModel pending)
+        {
+            // Wildcard rules also match \\wsl.localhost paths; answer opensnitchd instead of
+            // creating a Windows rule, which would leave the daemon waiting and then allow.
+            // OpenSnitch only asks about outbound connections, so an inbound-only wildcard does not apply.
+            var wildcard = _wildcardRuleService.MatchOutbound(pending);
+            if (wildcard != null)
+            {
+                pending.WslReply!(wildcard.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "BlockOnce" : "AllowOnce", default);
+                return;
+            }
+            if (AnswerWslWithoutLockdown(pending, IsLockedDown)) return;
+            OnPendingConnectionDetected(pending);
+        }
+
+        // Without Lockdown everything without a block rule may connect, so opensnitchd gets an answer and the
+        // user no question. "Once" saves no rule: the program is asked about again when Lockdown is back on.
+        public static bool AnswerWslWithoutLockdown(PendingConnectionViewModel pending, bool lockedDown)
+        {
+            if (lockedDown || pending.WslReply == null) return false;
+            pending.WslReply("AllowOnce", default);
+            return true;
+        }
+
         private void OnPendingConnectionDetected(PendingConnectionViewModel pending)
         {
             void ProcessDetection()
@@ -875,6 +1007,7 @@ namespace MinimalFirewall
 
                 if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
                 {
+                    pending.WslReply?.Invoke("Ignore", default);
                     _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                     return;
                 }
@@ -915,6 +1048,12 @@ namespace MinimalFirewall
 
         public void ProcessSpecificAllow(PendingConnectionViewModel pending)
         {
+            if (pending.IsWsl)
+            {
+                // opensnitch 1.5 cannot receive list rules over gRPC; allow the program instead.
+                ProcessDashboardAction(pending, "Allow");
+                return;
+            }
             _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
             _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
             PendingConnections.Remove(pending);
@@ -954,6 +1093,20 @@ namespace MinimalFirewall
             PendingConnectionViewModel pending,
             WildcardRule newRule)
         {
+            if (pending.IsWsl)
+            {
+                if (!await _backgroundTaskService.AddWildcardRuleAsync(newRule))
+                {
+                    return false;
+                }
+
+                PendingConnections.Remove(pending);
+                DashboardActionProcessed?.Invoke(pending, true);
+                // The saved wildcard answers opensnitchd; if its limits exclude this connection, the user is asked again.
+                AddWslPendingConnection(pending);
+                return true;
+            }
+
             if (newRule.IsIgnore)
             {
                 if (!await _backgroundTaskService.AddWildcardRuleAsync(newRule))

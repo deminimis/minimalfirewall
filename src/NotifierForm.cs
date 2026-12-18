@@ -152,6 +152,14 @@ namespace MinimalFirewall
             if (!SystemIcmpv6Rule.AppliesTo(pending))
                 SetupAllowMenu();
             SetupIgnoreMenu();
+
+            if (pending.IsWsl)
+            {
+                // opensnitchd holds the connection until a decision; Windows publisher rules do not apply.
+                Text = "WSL Connection";
+                infoLabel.Text = $"WSL program waiting for a {pending.Direction} connection to {pending.RemoteAddress}:{pending.RemotePort}:";
+                trustPublisherCheckBox.Visible = false;
+            }
         }
 
         private void ShowDetails(System.Collections.Generic.IEnumerable<(string Label, string Value)> details)
