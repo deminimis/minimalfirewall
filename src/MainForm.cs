@@ -39,6 +39,8 @@ namespace MinimalFirewall
         private IconService _iconService = null!;
         private PublisherWhitelistService _whitelistService = null!;
         private BackgroundFirewallTaskService _backgroundTaskService = null!;
+        private WslOpenSnitchBridge _wslBridge = null!;
+        private bool _wslSetupRetried;
         private MainViewModel _mainViewModel = null!;
         private readonly Queue<PendingConnectionViewModel> _popupQueue = [];
         private volatile bool _isPopupVisible = false;
@@ -178,6 +180,70 @@ namespace MinimalFirewall
             liveConnectionsControl1.Initialize(_mainViewModel.TrafficMonitorViewModel, _appSettings, _iconService, _backgroundTaskService, _actionsService);
 
             settingsControl1.Initialize(_appSettings, _startupService, _whitelistService, _actionsService, _activityLogger, _mainViewModel, appImageList, "Version " + Assembly.GetExecutingAssembly().GetName()?.Version?.ToString(3));
+
+            _wslBridge = new WslOpenSnitchBridge(msg => _activityLogger.LogDebug(msg));
+            _wslBridge.ConnectionAsked += _mainViewModel.AddWslPendingConnection;
+            _mainViewModel.WslBridge = _wslBridge;
+            // Deferred so a change made from the Rules tab finishes before the list is rebuilt.
+            _wslBridge.RulesChanged += () =>
+            {
+                if (IsHandleCreated && !IsDisposed) BeginInvoke(() =>
+                {
+                    _mainViewModel.MergeWslRules();
+                    rulesControl1.ApplyRulesFilters();
+                    applicationsControl1.RefreshApplications();
+                });
+            };
+            _wslBridge.Failed += step => SafeInvoke(() => ShowWslSetupStep(step));
+            _wslBridge.Connected += () => SafeInvoke(() =>
+            {
+                if (!_wslSetupRetried) return;
+                _wslSetupRetried = false;
+                BeginInvoke(() => MessageBox.Show(this, "WSL filtering is active. While Lockdown Mode is on, new Linux programs now ask before they connect.",
+                    "Filter WSL programs", MessageBoxButtons.OK, MessageBoxIcon.Information));
+            });
+            if (_appSettings.WslOpenSnitchEnabled) _wslBridge.Start();
+        }
+
+        // Guides the user through one missing prerequisite at a time; nothing is installed without them.
+        private void ShowWslSetupStep(WslSetupStep step)
+        {
+            _wslSetupRetried = false;
+            var page = new TaskDialogPage
+            {
+                Caption = "Filter WSL programs",
+                Heading = step.Problem,
+                Text = step.Commands.Length > 0 ? $"{step.Instructions}\n\n{step.Commands}" : step.Instructions,
+                Footnote = "WSL programs are not filtered until this is done.",
+                Icon = TaskDialogIcon.Warning,
+                SizeToContent = true,
+                AllowCancel = true,
+            };
+            if (step.Commands.Length > 0)
+            {
+                var copy = new TaskDialogButton(step.RunInWsl ? "Copy command and open WSL" : "Copy command") { AllowCloseDialog = false };
+                copy.Click += (_, _) =>
+                {
+                    try
+                    {
+                        Clipboard.SetText(step.Commands);
+                        if (step.RunInWsl) Process.Start(new ProcessStartInfo("wsl.exe", "--cd ~") { UseShellExecute = true });
+                    }
+                    catch (Exception ex) when (ex is ExternalException or Win32Exception)
+                    {
+                        _activityLogger.LogException("WslSetup", ex);
+                    }
+                };
+                page.Buttons.Add(copy);
+            }
+            var retry = new TaskDialogButton("Check again");
+            page.Buttons.Add(retry);
+            page.Buttons.Add(TaskDialogButton.Close);
+
+            if (TaskDialog.ShowDialog(this, page) != retry) return;
+            _wslSetupRetried = true;
+            _wslBridge.Stop();
+            _wslBridge.Start();
         }
 
         private void OnQueueCountChanged(int count)
@@ -208,6 +274,7 @@ namespace MinimalFirewall
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
 
             _appSettings?.PropertyChanged -= AppSettings_PropertyChanged;
+            _wslBridge?.Dispose();
 
             _cachedArrowPen?.Dispose();
             base.OnFormClosed(e);
@@ -652,6 +719,12 @@ namespace MinimalFirewall
             {
                 _mainViewModel?.UpdateDnsTimerInterval();
             }
+
+            if (e.PropertyName == nameof(AppSettings.WslOpenSnitchEnabled) && _wslBridge != null)
+            {
+                if (_appSettings.WslOpenSnitchEnabled) _wslBridge.Start();
+                else _wslBridge.Stop();
+            }
         }
 
         private void OnPopupRequired(PendingConnectionViewModel pending)
@@ -827,6 +900,7 @@ namespace MinimalFirewall
                 {
                     if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
                     {
+                        pending.WslReply?.Invoke("Ignore", default);
                         _mainViewModel.PendingConnections.Remove(pending);
                         _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                         continue;
@@ -924,6 +998,8 @@ namespace MinimalFirewall
                 using var wildcardDialog = new WildcardCreatorForm(_wildcardRuleService, pending.AppPath, _appSettings);
                 if (wildcardDialog.ShowDialog(this) != DialogResult.OK)
                 {
+                    // opensnitchd holds the connection until it gets an answer.
+                    pending.WslReply?.Invoke("Ignore", default);
                     _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                     return;
                 }
