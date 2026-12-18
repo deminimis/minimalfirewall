@@ -19,8 +19,13 @@ namespace MinimalFirewall
         private Dictionary<WildcardRule, (Regex? FolderRegex, Regex? ExeRegex)> _regexCache = [];
 
         public WildcardRuleService()
+            : this(ConfigPathManager.GetConfigPath("wildcard_rules.json"))
         {
-            _configPath = ConfigPathManager.GetConfigPath("wildcard_rules.json");
+        }
+
+        internal WildcardRuleService(string configPath)
+        {
+            _configPath = configPath;
             LoadRules();
         }
 
@@ -39,17 +44,28 @@ namespace MinimalFirewall
 
         public void AddRule(WildcardRule rule)
         {
+            ArgumentNullException.ThrowIfNull(rule);
+
             _lock.EnterWriteLock();
             try
             {
-                // Check for duplicates
-                if (!_rules.Any(r => r.FolderPath.Equals(rule.FolderPath, StringComparison.OrdinalIgnoreCase) &&
-                                     r.ExeName.Equals(rule.ExeName, StringComparison.OrdinalIgnoreCase)))
+                var existing = _rules.FirstOrDefault(existing => RulesEqual(existing, rule));
+                if (existing != null)
                 {
-                    _rules.Add(rule);
-                    UpdateCacheForRule(rule); 
-                    SaveRules();
+                    if (rule.IsIgnore && rule.IgnoreUntil is { } deadline &&
+                        (existing.IgnoreUntil == null || deadline > existing.IgnoreUntil))
+                    {
+                        _rules[_rules.IndexOf(existing)] = rule;
+                        _regexCache.Remove(existing);
+                        UpdateCacheForRule(rule);
+                        SaveRules();
+                    }
+                    return;
                 }
+
+                _rules.Add(rule);
+                UpdateCacheForRule(rule);
+                SaveRules();
             }
             finally
             {
@@ -57,33 +73,39 @@ namespace MinimalFirewall
             }
         }
 
-        public void UpdateRule(WildcardRule oldRule, WildcardRule newRule)
+        public bool UpdateRule(
+            WildcardRule oldRule,
+            WildcardRule newRule)
         {
+            ArgumentNullException.ThrowIfNull(oldRule);
+            ArgumentNullException.ThrowIfNull(newRule);
+
             _lock.EnterWriteLock();
             try
             {
-                var ruleToRemove = _rules.FirstOrDefault(r =>
-                    r.FolderPath.Equals(oldRule.FolderPath, StringComparison.OrdinalIgnoreCase) &&
-                    r.ExeName.Equals(oldRule.ExeName, StringComparison.OrdinalIgnoreCase) &&
-                    r.Action.Equals(oldRule.Action, StringComparison.OrdinalIgnoreCase) &&
-                    r.Protocol == oldRule.Protocol &&
-                    r.LocalPorts.Equals(oldRule.LocalPorts, StringComparison.OrdinalIgnoreCase) &&
-                    r.RemotePorts.Equals(oldRule.RemotePorts, StringComparison.OrdinalIgnoreCase) &&
-                    r.RemoteAddresses.Equals(oldRule.RemoteAddresses, StringComparison.OrdinalIgnoreCase));
+                WildcardRule? storedRule =
+                    _rules.FirstOrDefault(rule =>
+                        RulesEqual(rule, oldRule));
 
-                if (ruleToRemove != null)
+                if (storedRule == null)
                 {
-                    _rules.Remove(ruleToRemove);
-                    _regexCache.Remove(ruleToRemove);
+                    return false;
                 }
 
-                if (!_rules.Any(r => r.FolderPath.Equals(newRule.FolderPath, StringComparison.OrdinalIgnoreCase) &&
-                                     r.ExeName.Equals(newRule.ExeName, StringComparison.OrdinalIgnoreCase)))
+                if (_rules.Any(rule =>
+                        !ReferenceEquals(rule, storedRule) &&
+                        RulesEqual(rule, newRule)))
                 {
-                    _rules.Add(newRule);
-                    UpdateCacheForRule(newRule);
+                    return false;
                 }
+
+                int index = _rules.IndexOf(storedRule);
+
+                _regexCache.Remove(storedRule);
+                _rules[index] = newRule;
+                UpdateCacheForRule(newRule);
                 SaveRules();
+                return true;
             }
             finally
             {
@@ -93,24 +115,23 @@ namespace MinimalFirewall
 
         public void RemoveRule(WildcardRule rule)
         {
+            ArgumentNullException.ThrowIfNull(rule);
+
             _lock.EnterWriteLock();
             try
             {
-                var ruleToRemove = _rules.FirstOrDefault(r =>
-                    r.FolderPath.Equals(rule.FolderPath, StringComparison.OrdinalIgnoreCase) &&
-                    r.ExeName.Equals(rule.ExeName, StringComparison.OrdinalIgnoreCase) &&
-                    r.Action.Equals(rule.Action, StringComparison.OrdinalIgnoreCase) &&
-                    r.Protocol == rule.Protocol &&
-                    r.LocalPorts.Equals(rule.LocalPorts, StringComparison.OrdinalIgnoreCase) &&
-                    r.RemotePorts.Equals(rule.RemotePorts, StringComparison.OrdinalIgnoreCase) &&
-                    r.RemoteAddresses.Equals(rule.RemoteAddresses, StringComparison.OrdinalIgnoreCase));
+                WildcardRule? storedRule =
+                    _rules.FirstOrDefault(existing =>
+                        RulesEqual(existing, rule));
 
-                if (ruleToRemove != null)
+                if (storedRule == null)
                 {
-                    _rules.Remove(ruleToRemove);
-                    _regexCache.Remove(ruleToRemove); // Remove from cache
-                    SaveRules();
+                    return;
                 }
+
+                _rules.Remove(storedRule);
+                _regexCache.Remove(storedRule);
+                SaveRules();
             }
             finally
             {
@@ -277,6 +298,36 @@ namespace MinimalFirewall
             return folder;
         }
 
+        private static bool RulesEqual(
+            WildcardRule left,
+            WildcardRule right)
+        {
+            static bool Equal(string? a, string? b) =>
+                string.Equals(
+                    a?.Trim(),
+                    b?.Trim(),
+                    StringComparison.OrdinalIgnoreCase);
+
+            return
+                Equal(
+                    PathResolver.NormalizePath(left.FolderPath)
+                        .TrimEnd('\\', '/'),
+                    PathResolver.NormalizePath(right.FolderPath)
+                        .TrimEnd('\\', '/')) &&
+                Equal(
+                    string.IsNullOrWhiteSpace(left.ExeName)
+                        ? "*"
+                        : left.ExeName,
+                    string.IsNullOrWhiteSpace(right.ExeName)
+                        ? "*"
+                        : right.ExeName) &&
+                Equal(left.Action, right.Action) &&
+                left.Protocol == right.Protocol &&
+                Equal(left.LocalPorts, right.LocalPorts) &&
+                Equal(left.RemotePorts, right.RemotePorts) &&
+                Equal(left.RemoteAddresses, right.RemoteAddresses);
+        }
+
         // A folder prefix only matches on a separator boundary: "C:\Tools" must not match "C:\ToolsEvil\x.exe".
         public static bool IsInFolder(string? path, string? folder)
         {
@@ -296,26 +347,40 @@ namespace MinimalFirewall
                 && (path[root.Length] == '\\' || path[root.Length] == '/');
         }
 
-        public WildcardRule? Match(string path)
+        public WildcardRule? Match(string path) => Match(path, ignoreOnly: false);
+
+        internal bool ShouldIgnoreNotification(string path) => Match(path, ignoreOnly: true) != null;
+
+        private WildcardRule? Match(string path, bool ignoreOnly)
         {
             if (string.IsNullOrEmpty(path))
             {
                 return null;
             }
 
-            string normalizedPath = PathResolver.NormalizePath(path);
-            string fileName = Path.GetFileName(normalizedPath);
-
+            // Preserve the regular rule lookup's path resolution outside the lock. Notification
+            // lookups can skip path resolution altogether when there are no active Ignore rules.
+            string? normalizedPath = ignoreOnly ? null : PathResolver.NormalizePath(path);
+            string? fileName = Path.GetFileName(normalizedPath);
             _lock.EnterReadLock();
             try
             {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
                 foreach (var rule in _rules)
                 {
+                    if (rule.IsIgnore != ignoreOnly ||
+                        (ignoreOnly && (rule.IgnoreUntil == null || rule.IgnoreUntil <= now)))
+                    {
+                        continue;
+                    }
+
                     if (!_regexCache.TryGetValue(rule, out var regexes))
                     {
                         continue;
                     }
 
+                    normalizedPath ??= PathResolver.NormalizePath(path);
+                    fileName ??= Path.GetFileName(normalizedPath);
                     string expandedFolderPath = PathResolver.NormalizePath(rule.FolderPath);
                     bool isFolderMatch = false;
 

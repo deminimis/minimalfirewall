@@ -25,18 +25,45 @@ namespace MinimalFirewall
             return (INetFwPolicy2)Activator.CreateInstance(_firewallPolicyType.Value)!;
         }
 
+        // Bit mask of the active profiles (NET_FW_PROFILE_TYPE2_), or 0 when it cannot be read.
+        public static int GetCurrentProfileTypes()
+        {
+            INetFwPolicy2? firewallPolicy = null;
+            try
+            {
+                firewallPolicy = GetLocalPolicy();
+                return firewallPolicy.CurrentProfileTypes;
+            }
+            catch (Exception ex) when (ex is COMException or InvalidOperationException)
+            {
+                Debug.WriteLine($"[ERROR] GetCurrentProfileTypes: {ex.Message}");
+                return 0;
+            }
+            finally
+            {
+                if (firewallPolicy != null)
+                {
+                    Marshal.ReleaseComObject(firewallPolicy);
+                }
+            }
+        }
+
         public static List<T> GetAllRulesMapped<T>(Func<INetFwRule2, T> mapper)
         {
             var mappedList = new List<T>();
-            INetFwPolicy2 firewallPolicy = GetLocalPolicy();
-            if (firewallPolicy?.Rules == null)
-            {
-                return mappedList;
-            }
+            INetFwPolicy2? firewallPolicy = null;
+            INetFwRules? comRules = null;
 
-            var comRules = firewallPolicy.Rules;
             try
             {
+                firewallPolicy = GetLocalPolicy();
+                comRules = firewallPolicy.Rules;
+
+                if (comRules == null)
+                {
+                    return mappedList;
+                }
+
                 foreach (INetFwRule2 rule in comRules)
                 {
                     if (rule == null)
@@ -50,14 +77,16 @@ namespace MinimalFirewall
                     }
                     catch (Exception ex)
                     {
-                        // Ignore rules that fail to map
-                        Debug.WriteLine($"[WARN] GetAllRulesMapped: Failed to map firewall rule: {ex.Message}");
+                        Debug.WriteLine(
+                            $"[WARN] GetAllRulesMapped: Failed to map firewall rule: {ex.Message}");
                     }
                     finally
                     {
                         Marshal.ReleaseComObject(rule);
                     }
                 }
+
+                return mappedList;
             }
             finally
             {
@@ -71,7 +100,6 @@ namespace MinimalFirewall
                     Marshal.ReleaseComObject(firewallPolicy);
                 }
             }
-            return mappedList;
         }
 
         private sealed record ApplicationReplacementPlan
@@ -2548,7 +2576,7 @@ namespace MinimalFirewall
             }
         }
 
-        public static void CreateRule(INetFwRule2 rule)
+        public static void CreateRule(INetFwRule2 rule, bool requireExactRule = false)
         {
             INetFwPolicy2? firewallPolicy = null;
             INetFwRules? rulesCollection = null;
@@ -2566,15 +2594,19 @@ namespace MinimalFirewall
 
                 firewallPolicy = GetLocalPolicy();
 
-                if (firewallPolicy.Rules == null)
+                rulesCollection = firewallPolicy.Rules;
+                if (rulesCollection == null)
                 {
+                    if (requireExactRule)
+                    {
+                        throw new InvalidOperationException("Windows Firewall rules collection is unavailable.");
+                    }
+
                     Debug.WriteLine(
                         "[ERROR] CreateRule: Firewall rules collection is null.");
 
                     return;
                 }
-
-                rulesCollection = firewallPolicy.Rules;
 
                 try
                 {
@@ -2603,7 +2635,7 @@ namespace MinimalFirewall
             }
             catch (COMException ex)
             {
-                if (ex.HResult ==
+                if (!requireExactRule && ex.HResult ==
                     HRESULT_FROM_WIN32_ERROR_ALREADY_EXISTS)
                 {
                     Debug.WriteLine(
