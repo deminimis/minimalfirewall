@@ -190,6 +190,12 @@ internal static class PopupChecks
         using var wildcard = new WildcardCreatorForm(null!, new AppSettings { Theme = "Light" });
         wildcard.Show();
         var controls = Descendants(wildcard).ToList();
+        CheckWildcardButtons(wildcard, "collapsed");
+        var advanced = controls.OfType<Button>().Single(control => control.Name == "advancedButton");
+        advanced.PerformClick();
+        CheckWildcardButtons(wildcard, "expanded");
+        advanced.PerformClick();
+        CheckWildcardButtons(wildcard, "collapsed again");
         controls.OfType<TextBox>().Single(control => control.Name == "folderPathTextBox").Text = Path.GetTempPath();
         controls.OfType<RadioButton>().Single(control => control.Name == "ignoreRadio").Checked = true;
         var combo = controls.OfType<ComboBox>().Single(control => control.Name == "ignoreDurationCombo");
@@ -200,6 +206,22 @@ internal static class PopupChecks
         Check(wildcard.DialogResult == DialogResult.OK && wildcard.NewRule.Action == "Ignore" &&
             wildcard.NewRule.IgnoreUntil >= before.AddHours(4) && wildcard.NewRule.IgnoreUntil <= DateTimeOffset.UtcNow.AddHours(4),
             "Saving a wildcard Ignore must keep the selected deadline.");
+    }
+
+    private static void CheckWildcardButtons(Form form, string state)
+    {
+        Application.DoEvents();
+        Capture(form, $"wildcard-{state.Replace(' ', '-')}.png",
+            Path.Combine(Environment.CurrentDirectory, "artifacts", "applications"));
+        Control ok = form.Controls["okButton"]!;
+        Control cancel = form.Controls["cancelButton"]!;
+        int contentBottom = form.Controls.Cast<Control>()
+            .Where(control => control.Visible && control != ok && control != cancel).Max(control => control.Bottom);
+        Check(ok.Top == cancel.Top && ok.Height == cancel.Height && ok.Right < cancel.Left,
+            $"Wildcard dialog, {state}: OK {ok.Bounds} and Cancel {cancel.Bounds} must share one line.");
+        Check(ok.Top >= contentBottom && ok.Top - contentBottom <= ok.Height,
+            $"Wildcard dialog, {state}: the buttons must follow the content, gap {ok.Top - contentBottom}.");
+        Check(form.ClientRectangle.Contains(cancel.Bounds), $"Wildcard dialog, {state}: Cancel must stay inside the dialog.");
     }
 
     private static void Capture(Form form, string filename, string directory)
