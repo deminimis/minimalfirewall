@@ -34,6 +34,7 @@ namespace MinimalFirewall
 
             FitButtons();
             ResumeLayout(true);
+            PlaceDialogButtons();
         }
 
         private void FitButtons()
@@ -63,31 +64,30 @@ namespace MinimalFirewall
             int advancedDelta = Grow(advancedButton);
             MoveControlsBelow(advancedButton, advancedDelta);
 
-            int rightMargin = ClientSize.Width - cancelButton.Right;
-            int bottomMargin = ClientSize.Height - cancelButton.Bottom;
-
-            int okDelta = Grow(okButton);
-            int cancelDelta = Grow(cancelButton);
-            int dialogDelta = Math.Max(okDelta, cancelDelta);
-
+            Grow(okButton);
+            Grow(cancelButton);
             int buttonHeight = Math.Max(okButton.Height, cancelButton.Height);
             okButton.Height = buttonHeight;
             cancelButton.Height = buttonHeight;
+        }
 
-            if (dialogDelta > 0)
-            {
-                ClientSize = new Size(
-                    ClientSize.Width,
-                    ClientSize.Height + dialogDelta);
-            }
+        // Run this outside SuspendLayout: the bottom anchors move the buttons when the height changes.
+        private void PlaceDialogButtons()
+        {
+            Control lastControl = advancedGroupBox.Visible ? advancedGroupBox : advancedButton;
+            int top = lastControl.Bottom + LogicalToDeviceUnits(13);
+
+            ClientSize = new Size(
+                ClientSize.Width,
+                top + cancelButton.Height + LogicalToDeviceUnits(9));
 
             cancelButton.Location = new Point(
-                ClientSize.Width - rightMargin - cancelButton.Width,
-                ClientSize.Height - bottomMargin - cancelButton.Height);
+                exeNameTextBox.Right - cancelButton.Width,
+                top);
 
             okButton.Location = new Point(
                 cancelButton.Left - 6 - okButton.Width,
-                cancelButton.Top);
+                top);
         }
 
         private void MoveControlsBelow(Control source, int delta)
@@ -330,9 +330,8 @@ namespace MinimalFirewall
 
         private void advancedButton_Click(object sender, EventArgs e)
         {
-            bool isVisible = advancedGroupBox.Visible;
-            advancedGroupBox.Visible = !isVisible;
-            Height += isVisible ? -advancedGroupBox.Height : advancedGroupBox.Height;
+            advancedGroupBox.Visible = !advancedGroupBox.Visible;
+            PlaceDialogButtons();
         }
 
         // --- Non-Blocking Validation Events ---
