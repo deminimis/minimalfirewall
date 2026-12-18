@@ -357,7 +357,7 @@ internal static class Program
             var target = typeof(FirewallRuleService).GetMethod(method)!;
             object? argument = target.GetParameters()[0].ParameterType.IsEnum
                 ? Enum.ToObject(target.GetParameters()[0].ParameterType, 1) : null;
-            try { target.Invoke(null, [argument]); }
+            try { target.Invoke(null, [argument, .. target.GetParameters().Skip(1).Select(p => p.DefaultValue)]); }
             catch (TargetInvocationException ex) when (ex.InnerException is UnauthorizedAccessException) { continue; }
             throw new InvalidOperationException($"{method} reached COM without a policy owner.");
         }

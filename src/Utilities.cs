@@ -286,11 +286,20 @@ namespace MinimalFirewall
             }
         }
 
+        internal static bool IsSystemApplication(string? path) =>
+            string.Equals(path, "System", StringComparison.OrdinalIgnoreCase);
+
         public static string NormalizePath(string path)
         {
             if (string.IsNullOrEmpty(path))
             {
                 return string.Empty;
+            }
+
+            // Windows Firewall uses this literal for the kernel, not a relative filename.
+            if (IsSystemApplication(path))
+            {
+                return "System";
             }
 
             string expandedPath;

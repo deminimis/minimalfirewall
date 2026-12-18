@@ -2591,7 +2591,7 @@ namespace MinimalFirewall
             }
         }
 
-        public static void CreateRule(INetFwRule2 rule)
+        public static void CreateRule(INetFwRule2 rule, bool requireExactRule = false)
         {
             FirewallRuntime.EnsurePolicyWriter();
             INetFwPolicy2? firewallPolicy = null;
@@ -2610,15 +2610,19 @@ namespace MinimalFirewall
 
                 firewallPolicy = GetLocalPolicy();
 
-                if (firewallPolicy.Rules == null)
+                rulesCollection = firewallPolicy.Rules;
+                if (rulesCollection == null)
                 {
+                    if (requireExactRule)
+                    {
+                        throw new InvalidOperationException("Windows Firewall rules collection is unavailable.");
+                    }
+
                     Debug.WriteLine(
                         "[ERROR] CreateRule: Firewall rules collection is null.");
 
                     return;
                 }
-
-                rulesCollection = firewallPolicy.Rules;
 
                 try
                 {
@@ -2647,7 +2651,7 @@ namespace MinimalFirewall
             }
             catch (COMException ex)
             {
-                if (ex.HResult ==
+                if (!requireExactRule && ex.HResult ==
                     HRESULT_FROM_WIN32_ERROR_ALREADY_EXISTS)
                 {
                     Debug.WriteLine(

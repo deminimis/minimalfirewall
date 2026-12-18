@@ -9,7 +9,9 @@ namespace MinimalFirewall
         private System.Windows.Forms.TextBox exeNameTextBox;
         private System.Windows.Forms.RadioButton allowRadio;
         private System.Windows.Forms.RadioButton blockRadio;
+        private System.Windows.Forms.RadioButton ignoreRadio;
         private System.Windows.Forms.ComboBox directionCombo;
+        private System.Windows.Forms.ComboBox ignoreDurationCombo;
         private DarkModeForms.ThemedButton okButton;
         private DarkModeForms.ThemedButton cancelButton;
         private System.Windows.Forms.GroupBox actionGroupBox;
@@ -47,6 +49,8 @@ namespace MinimalFirewall
             exeNameTextBox = new TextBox();
             actionGroupBox = new GroupBox();
             directionCombo = new System.Windows.Forms.ComboBox();
+            ignoreDurationCombo = new ComboBox();
+            ignoreRadio = new RadioButton();
             blockRadio = new RadioButton();
             allowRadio = new RadioButton();
             okButton = new DarkModeForms.ThemedButton();
@@ -101,6 +105,8 @@ namespace MinimalFirewall
             // actionGroupBox
             // 
             actionGroupBox.Controls.Add(directionCombo);
+            actionGroupBox.Controls.Add(ignoreDurationCombo);
+            actionGroupBox.Controls.Add(ignoreRadio);
             actionGroupBox.Controls.Add(blockRadio);
             actionGroupBox.Controls.Add(allowRadio);
             actionGroupBox.Location = new Point(20, 192);
@@ -121,12 +127,28 @@ namespace MinimalFirewall
             directionCombo.Margin = new Padding(3, 2, 3, 2);
             directionCombo.Name = "directionCombo";
             directionCombo.Size = new Size(246, 24);
-            directionCombo.TabIndex = 2;
+            directionCombo.TabIndex = 3;
+
+            ignoreDurationCombo.AccessibleName = "Ignore duration";
+            ignoreDurationCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            ignoreDurationCombo.Location = directionCombo.Location;
+            ignoreDurationCombo.Name = "ignoreDurationCombo";
+            ignoreDurationCombo.Size = directionCombo.Size;
+            ignoreDurationCombo.TabIndex = 3;
+            ignoreDurationCombo.Visible = false;
+
+            ignoreRadio.AutoSize = true;
+            ignoreRadio.Location = new Point(18, 83);
+            ignoreRadio.Name = "ignoreRadio";
+            ignoreRadio.TabIndex = 2;
+            ignoreRadio.Text = "Ignore";
+            ignoreRadio.UseVisualStyleBackColor = true;
+            ignoreRadio.CheckedChanged += ignoreRadio_CheckedChanged;
             // 
             // blockRadio
             // 
             blockRadio.AutoSize = true;
-            blockRadio.Location = new Point(18, 73);
+            blockRadio.Location = new Point(18, 53);
             blockRadio.Margin = new Padding(3, 2, 3, 2);
             blockRadio.Name = "blockRadio";
             blockRadio.Size = new Size(60, 20);

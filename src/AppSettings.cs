@@ -29,6 +29,7 @@ namespace MinimalFirewall
         internal Func<string, object?, bool>? PolicyChangeRequested { get; set; }
 
         private bool _isPopupsEnabled = true; // Default changed, was false
+        private bool _keepNotificationsOnTop;
         private bool _isLoggingEnabled;
         private string _theme = "Dark";
         private bool _startOnSystemStartup;
@@ -80,6 +81,7 @@ namespace MinimalFirewall
         private int _windowState = (int)FormWindowState.Maximized;
 
         public bool IsPopupsEnabled { get => _isPopupsEnabled; set => SetField(ref _isPopupsEnabled, value); }
+        public bool KeepNotificationsOnTop { get => _keepNotificationsOnTop; set => SetField(ref _keepNotificationsOnTop, value); }
         public bool IsLoggingEnabled { get => _isLoggingEnabled; set => SetField(ref _isLoggingEnabled, value); }
         public string Theme { get => _theme; set => SetField(ref _theme, value); }
         public bool StartOnSystemStartup { get => _startOnSystemStartup; set => SetField(ref _startOnSystemStartup, value); }

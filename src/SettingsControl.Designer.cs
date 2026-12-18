@@ -42,6 +42,7 @@ namespace MinimalFirewall
             autoRefreshTextBox = new TextBox();
             loggingSwitch = new CheckBox();
             popupsSwitch = new CheckBox();
+            keepNotificationsOnTopSwitch = new CheckBox();
             darkModeSwitch = new CheckBox();
             autoThemeSwitch = new CheckBox();
             startOnStartupSwitch = new CheckBox();
@@ -418,6 +419,17 @@ namespace MinimalFirewall
             popupsSwitch.UseVisualStyleBackColor = true;
             popupsSwitch.CheckedChanged += PopupsSwitch_CheckedChanged;
             // 
+            // keepNotificationsOnTopSwitch
+            //
+            keepNotificationsOnTopSwitch.AutoSize = true;
+            keepNotificationsOnTopSwitch.Location = new Point(306, 197);
+            keepNotificationsOnTopSwitch.Margin = new Padding(4, 3, 4, 3);
+            keepNotificationsOnTopSwitch.Name = "keepNotificationsOnTopSwitch";
+            keepNotificationsOnTopSwitch.TabIndex = 43;
+            keepNotificationsOnTopSwitch.Text = "Keep notifications on top";
+            keepNotificationsOnTopSwitch.UseVisualStyleBackColor = true;
+            keepNotificationsOnTopSwitch.CheckedChanged += KeepNotificationsOnTopSwitch_CheckedChanged;
+            //
             // darkModeSwitch
             // 
             darkModeSwitch.AutoSize = true;
@@ -506,6 +518,7 @@ namespace MinimalFirewall
             mainSettingsPanel.Controls.Add(autoRefreshTextBox);
             mainSettingsPanel.Controls.Add(loggingSwitch);
             mainSettingsPanel.Controls.Add(popupsSwitch);
+            mainSettingsPanel.Controls.Add(keepNotificationsOnTopSwitch);
             mainSettingsPanel.Controls.Add(darkModeSwitch);
             mainSettingsPanel.Controls.Add(autoThemeSwitch);
             mainSettingsPanel.Controls.Add(startOnStartupSwitch);
@@ -728,6 +741,7 @@ namespace MinimalFirewall
         private System.Windows.Forms.TextBox autoRefreshTextBox;
         private System.Windows.Forms.CheckBox loggingSwitch;
         private System.Windows.Forms.CheckBox popupsSwitch;
+        private System.Windows.Forms.CheckBox keepNotificationsOnTopSwitch;
         private System.Windows.Forms.CheckBox darkModeSwitch;
         private System.Windows.Forms.CheckBox autoThemeSwitch;
         private System.Windows.Forms.CheckBox startOnStartupSwitch;

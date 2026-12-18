@@ -288,7 +288,8 @@ internal sealed class ServiceEngine : IDisposable
                         pending = _notifications.Get(decision.PendingConnection.ServiceEventId, peer);
                         if (decision.Decision is not ("Allow" or "AllowLocalNetwork" or "Block" or "TemporaryAllow" or "Ignore"))
                             throw new InvalidDataException("Unknown pending-connection decision.");
-                        if (decision.Duration < TimeSpan.Zero || decision.Duration > TimeSpan.FromDays(30))
+                        if (decision.Duration < TimeSpan.Zero || (decision.Duration > TimeSpan.FromDays(30)
+                            && !(decision.Decision == "Ignore" && decision.Duration == TimeSpan.MaxValue)))
                             throw new InvalidDataException("Invalid decision duration.");
                         task.Payload = decision with { PendingConnection = pending };
                         allMatching = decision.Decision is "Allow" or "Block" or "TemporaryAllow";
@@ -309,7 +310,8 @@ internal sealed class ServiceEngine : IDisposable
                     var wildcard = request.Payload.Deserialize<WildcardDecision>() ?? throw new InvalidDataException("Missing wildcard decision.");
                     var wildcardPending = _notifications.Get(wildcard.ServiceEventId, peer);
                     await _tasks.ExecuteTaskAsync(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcard.Rule), stop).ConfigureAwait(false);
-                    await _tasks.ExecuteTaskAsync(wildcard.ToTask(wildcardPending), stop).ConfigureAwait(false);
+                    if (!wildcard.Rule.IsIgnore)
+                        await _tasks.ExecuteTaskAsync(wildcard.ToTask(wildcardPending), stop).ConfigureAwait(false);
                     _notifications.Resolve(wildcardPending, allMatching: true);
                     break;
                 case ServiceOperation.TemporaryAllowAll:

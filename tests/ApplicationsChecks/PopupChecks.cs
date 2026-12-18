@@ -1,6 +1,7 @@
 using DarkModeForms;
 using MinimalFirewall;
 using MinimalFirewall.TypedObjects;
+using System.Reflection;
 
 internal static class PopupChecks
 {
@@ -20,6 +21,20 @@ internal static class PopupChecks
             $"Popup details miss connection context: {details}");
         Check(NotifierForm.BuildConnectionDetails(new PendingConnectionViewModel { AppPath = @"C:\Missing\app.exe" }).Single() == ("Path", @"C:\Missing\app.exe"),
             "Popup details must fall back to the path for a missing file.");
+        CheckIgnoreOptions(sample);
+        using (var system = new NotifierForm(new PendingConnectionViewModel
+        {
+            AppPath = "System", Direction = "Incoming", Protocol = "58", ProcessId = "4",
+            RemoteAddress = "2001:db8:1111:2222:3333:4444:5555:6666", RemotePort = "0",
+            LocalAddress = "2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff", LocalPort = "128"
+        }, true))
+        {
+            system.Show();
+            ValidateLayout(system);
+            Check(Descendants(system).Single(c => c.Name == "allowButton").ContextMenuStrip == null,
+                "The System decision must not offer to widen the address pair to the local subnet.");
+            Capture(system, "notification-system-icmpv6.png", Path.Combine(Environment.CurrentDirectory, "artifacts", "applications"));
+        }
         foreach (bool dark in new[] { false, true })
         {
             using var real = new NotifierForm(sample, dark);
@@ -144,7 +159,47 @@ internal static class PopupChecks
                 Capture(notification, $"notification-{(dark ? "dark" : "light")}-font-{percent}.png", directory);
             }
         }
-        Console.WriteLine("Popup bounds, layout, large-font and default-button checks passed.");
+        Console.WriteLine("Popup bounds, layout, large-font, default-button and Ignore duration checks passed.");
+    }
+
+    private static void CheckIgnoreOptions(PendingConnectionViewModel sample)
+    {
+        using var connection = new NotifierForm(sample, false);
+        using var ruleAlert = new NotifierForm(new FirewallRuleChange
+        {
+            Rule = new AdvancedRuleViewModel { Name = "Third-party rule", Status = "Allow" }
+        }, false);
+
+        foreach (var popup in new[] { connection, ruleAlert })
+        {
+            popup.Show();
+            popup.AcceptButton!.PerformClick();
+            var menu = (ContextMenuStrip)typeof(NotifierForm).GetField("_ignoreMenu",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(popup)!;
+            Check(menu.Visible, "The Ignore button must open the duration menu.");
+            string[] durations = ["For 2 minutes", "For 10 minutes", "For 1 hour", "For 4 hours", "For 24 hours"];
+            foreach (string duration in durations)
+            {
+                Check(menu.Items.Cast<ToolStripItem>().Any(item => item.Text == duration), $"Missing Ignore option: {duration}");
+            }
+            menu.Items.Cast<ToolStripItem>().Single(item => item.Text == "For 10 minutes").PerformClick();
+            Check(popup.Result == NotifierForm.NotifierResult.Ignore && popup.TemporaryDuration == TimeSpan.FromMinutes(10),
+                "The Ignore menu must return the chosen duration.");
+        }
+
+        using var wildcard = new WildcardCreatorForm(null!, new AppSettings { Theme = "Light" });
+        wildcard.Show();
+        var controls = Descendants(wildcard).ToList();
+        controls.OfType<TextBox>().Single(control => control.Name == "folderPathTextBox").Text = Path.GetTempPath();
+        controls.OfType<RadioButton>().Single(control => control.Name == "ignoreRadio").Checked = true;
+        var combo = controls.OfType<ComboBox>().Single(control => control.Name == "ignoreDurationCombo");
+        Check(combo.Visible, "Wildcard Ignore must show the duration selector.");
+        combo.SelectedItem = "For 4 hours";
+        DateTimeOffset before = DateTimeOffset.UtcNow;
+        controls.OfType<Button>().Single(control => control.Name == "okButton").PerformClick();
+        Check(wildcard.DialogResult == DialogResult.OK && wildcard.NewRule.Action == "Ignore" &&
+            wildcard.NewRule.IgnoreUntil >= before.AddHours(4) && wildcard.NewRule.IgnoreUntil <= DateTimeOffset.UtcNow.AddHours(4),
+            "Saving a wildcard Ignore must keep the selected deadline.");
     }
 
     private static void Capture(Form form, string filename, string directory)

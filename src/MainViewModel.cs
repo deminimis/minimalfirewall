@@ -56,7 +56,7 @@ namespace MinimalFirewall
         public event Action? SystemChangesUpdated;
         public event Action<PendingConnectionViewModel>? PopupRequired;
         public event Action<FirewallRuleChange>? RulePopupRequired;
-        public event Action<PendingConnectionViewModel>? DashboardActionProcessed;
+        public event Action<PendingConnectionViewModel, bool>? DashboardActionProcessed;
         public event Action<string>? StatusTextChanged;
 
         public MainViewModel(
@@ -424,26 +424,6 @@ namespace MinimalFirewall
 
         public void AddPendingConnection(PendingConnectionViewModel pending)
         {
-            var matchingRule = pending.ServiceEventId == Guid.Empty ? _wildcardRuleService.Match(pending.AppPath) : null;
-            if (matchingRule != null)
-            {
-                if (matchingRule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase))
-                {
-                    var payload = new ApplyApplicationRulePayload
-                    {
-                        AppPaths = [pending.AppPath],
-                        Action = matchingRule.Action,
-                        WildcardSourcePath = matchingRule.FolderPath
-                    };
-                    _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, payload, "Applying wildcard match..."));
-                    return;
-                }
-                if (matchingRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-            }
-
             bool alreadyPending = PendingConnections.Any(p => pending.ServiceEventId != Guid.Empty
                 ? p.ServiceEventId == pending.ServiceEventId : p.AppPath.Equals(pending.AppPath, StringComparison.OrdinalIgnoreCase));
             if (!alreadyPending)
@@ -460,16 +440,19 @@ namespace MinimalFirewall
                     new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, TrustPublisher = trustPublisher }));
                 return;
             }
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
-
-            // Release the lock 
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            bool systemIcmp = SystemIcmpv6Rule.AppliesTo(pending);
+            if (!systemIcmp)
+            {
+                _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            }
 
             var payload = new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, TrustPublisher = trustPublisher };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing: {decision} {pending.FileName}"));
             PendingConnections.Remove(pending);
 
-            if (decision == "Allow" || decision == "Block")
+            // A scoped System rule must not appear as a blanket program rule.
+            if (!systemIcmp && (decision == "Allow" || decision == "Block"))
             {
                 string action = $"{decision} ({pending.Direction})";
                 FirewallActionsService.ParseActionString(action, out Actions parsedAction, out Directions parsedDirection);
@@ -504,7 +487,8 @@ namespace MinimalFirewall
                 AddRuleAndRefresh(newAggregatedRule);
             }
 
-            DashboardActionProcessed?.Invoke(pending);
+            // Closing a matching popup must not enqueue a second, app-wide Ignore.
+            DashboardActionProcessed?.Invoke(pending, systemIcmp);
         }
 
         public bool ToggleLockdownMode()
@@ -544,13 +528,17 @@ namespace MinimalFirewall
                     new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, Duration = duration }));
                 return;
             }
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, duration);
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            bool systemIcmp = SystemIcmpv6Rule.AppliesTo(pending);
+            if (!systemIcmp)
+            {
+                _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, duration);
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            }
 
             var payload = new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, Duration = duration };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing Temp: {pending.FileName}"));
             PendingConnections.Remove(pending);
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, systemIcmp);
         }
 
         public async Task ScanForSystemChangesAsync(CancellationToken token, IProgress<int>? progress = null)
@@ -1011,6 +999,12 @@ namespace MinimalFirewall
                     ReportedBlockedAttempts.Add(pending);
                 }
 
+                if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
+                {
+                    _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                    return;
+                }
+
                 bool alreadyPending = PendingConnections.Any(existing => pending.ServiceEventId != Guid.Empty
                     ? existing.ServiceEventId == pending.ServiceEventId : existing.AppPath.Equals(
                         pending.AppPath,
@@ -1080,29 +1074,43 @@ namespace MinimalFirewall
             var newAggregatedRule = CreateAggregatedRuleFromAdvancedRule(vm);
             AddRuleAndRefresh(newAggregatedRule);
 
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, false);
         }
 
-        public void CreateWildcardRule(
+        public async Task<bool> CreateWildcardRuleAsync(
             PendingConnectionViewModel pending,
             WildcardRule newRule)
         {
             if (FirewallRuntime.UsesService)
             {
-                var response = FirewallRuntime.Client!.Execute(new()
+                try
                 {
-                    Operation = ServiceOperation.CreateWildcardAndResolve,
-                    Payload = System.Text.Json.JsonSerializer.SerializeToElement(new WildcardDecision(pending.ServiceEventId, newRule))
-                });
-                FirewallRuntime.Client.NotifyState(response.State);
-                return;
+                    var response = await FirewallRuntime.Client!.ExecuteAsync(new()
+                    {
+                        Operation = ServiceOperation.CreateWildcardAndResolve,
+                        Payload = System.Text.Json.JsonSerializer.SerializeToElement(new WildcardDecision(pending.ServiceEventId, newRule))
+                    });
+                    FirewallRuntime.Client.NotifyState(response.State);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _activityLogger.LogException("CreateWildcardAndResolve", ex);
+                    return false;
+                }
             }
-            _eventListenerService.SnoozeNotificationsForApp(
-                pending.AppPath,
-                TimeSpan.FromSeconds(10));
-            _eventListenerService.ClearPendingNotification(
-                pending.AppPath,
-                pending.Direction);
+            if (newRule.IsIgnore)
+            {
+                if (!await _backgroundTaskService.AddWildcardRuleAsync(newRule))
+                {
+                    return false;
+                }
+
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                PendingConnections.Remove(pending);
+                DashboardActionProcessed?.Invoke(pending, true);
+                return true;
+            }
 
             _backgroundTaskService.EnqueueTask(
                 new FirewallTask(
@@ -1110,10 +1118,17 @@ namespace MinimalFirewall
                     newRule,
                     "Saving wildcard definition..."));
 
-            _backgroundTaskService.EnqueueTask(new WildcardDecision(pending.ServiceEventId, newRule).ToTask(pending));
+            if (!await _backgroundTaskService.ApplyWildcardMatchAsync(
+                (ApplyWildcardMatchPayload)new WildcardDecision(pending.ServiceEventId, newRule).ToTask(pending).Payload))
+            {
+                return false;
+            }
 
+            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(10));
+            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
             PendingConnections.Remove(pending);
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, false);
+            return true;
         }
 
         private HashSet<RuleType> GetCurrentRuleTypeFilters()
@@ -1262,7 +1277,7 @@ namespace MinimalFirewall
                 !state.Pending.Any(current => current.ServiceEventId == p.ServiceEventId)).ToList())
             {
                 PendingConnections.Remove(pending);
-                DashboardActionProcessed?.Invoke(pending);
+                DashboardActionProcessed?.Invoke(pending, true);
             }
             foreach (var pending in state.Pending) OnPendingConnectionDetected(pending);
         }

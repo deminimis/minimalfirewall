@@ -12,6 +12,8 @@ using System.Diagnostics;
 using System;
 using System.Threading;
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace MinimalFirewall
 {
@@ -698,7 +700,7 @@ namespace MinimalFirewall
 
         public void DeleteRulesForWildcard(WildcardRule wildcard)
         {
-            if (wildcard == null)
+            if (wildcard == null || wildcard.IsIgnore)
             {
                 return;
             }
@@ -709,7 +711,11 @@ namespace MinimalFirewall
                 List<string> deleted =
                     FirewallRuleService.DeleteRulesByDescription(description);
 
-                // Compatibility with rules made by older versions.
+                string previousDescription =
+                    $"{MFWConstants.WildcardDescriptionPrefix}{GetWildcardKey(wildcard)}]";
+                deleted.AddRange(FirewallRuleService.DeleteRulesByDescription(previousDescription));
+
+                // Older rules were tagged only by folder, which can be shared by several definitions.
                 if (deleted.Count == 0)
                 {
                     string legacyDescription =
@@ -1336,6 +1342,31 @@ namespace MinimalFirewall
             FirewallRuntime.EnsurePolicyWriter();
             if (pending == null) return;
             activityLogger.LogDebug($"Processing Pending Connection for '{pending.AppPath}'. Decision: {decision}, Duration: {duration}, Trust Publisher: {trustPublisher}");
+            if (decision != "Ignore" && SystemIcmpv6Rule.AppliesTo(pending))
+            {
+                // Keep the notification pending until the write finishes. A System-wide
+                // snooze would hide unrelated peers and protocols, even on failure.
+                try
+                {
+                    // Bypass executable validation and general rule replacement for this one pair.
+                    SystemIcmpv6Rule.Apply(pending, decision, duration,
+                        rule => CreateSingleAdvancedRule(rule, rule.InterfaceTypes, rule.IcmpTypesAndCodes, requireExactRule: true),
+                        _temporaryRuleManager, SetupRuleTimer, name => FirewallRuleService.DeleteRulesByName([name]));
+                    _dataService.InvalidateRuleCache();
+                }
+                catch (Exception ex)
+                {
+                    SafeShowMessageBox($"Could not apply the System ICMPv6 decision.\n\n{ex.Message}",
+                        "Minimal Firewall", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    throw;
+                }
+                finally
+                {
+                    eventListenerService.ClearPendingNotification(pending);
+                }
+                return;
+            }
+
             var shortSnoozeDuration = TimeSpan.FromSeconds(10);
             var longSnoozeDuration = TimeSpan.FromMinutes(2);
             // Never widen a local-network-only decision by trusting the publisher.
@@ -1350,7 +1381,10 @@ namespace MinimalFirewall
                 activityLogger.LogDebug($"[Warning] Attempted to trust publisher for '{pending.AppPath}', but no publisher information could be extracted.");
             }
 
-            eventListenerService.ClearPendingNotification(pending);
+            if (decision != "Ignore")
+            {
+                eventListenerService.ClearPendingNotification(pending);
+            }
             switch (decision)
             {
                 case "Allow":
@@ -1380,7 +1414,10 @@ namespace MinimalFirewall
 
                 case "Ignore":
                     var ignoreDuration = duration > TimeSpan.Zero ? duration : longSnoozeDuration;
-                    eventListenerService.SnoozeNotificationsForApp(pending.AppPath, ignoreDuration, pending.SourceSessionId, pending.SourceUserSid);
+                    // The service keeps one user's Ignore from hiding alerts in other sessions.
+                    eventListenerService.IgnoreNotificationsForApp(pending.AppPath, ignoreDuration,
+                        pending.ServiceEventId == Guid.Empty ? null : pending.SourceSessionId, pending.SourceUserSid);
+                    eventListenerService.ClearPendingNotification(pending);
                     activityLogger.LogDebug($"Ignored Connection for {ignoreDuration}: {pending.Direction} for {pending.AppPath}");
                     break;
             }
@@ -1451,6 +1488,7 @@ namespace MinimalFirewall
                         ruleRemoved = true;
 
                         _temporaryRuleManager.Remove(ruleName);
+                        _dataService.InvalidateRuleCache();
 
                         activityLogger.LogDebug(
                             $"Temporary rule {ruleName} expired and was removed.");
@@ -1467,19 +1505,10 @@ namespace MinimalFirewall
                     }
                     finally
                     {
-                        if (_temporaryRuleTimers.TryGetValue(
-                                ruleName,
-                                out var registeredTimer) &&
-                            ReferenceEquals(registeredTimer, newTimer) &&
-                            _temporaryRuleTimers.TryRemove(
-                                ruleName,
-                                out var removedTimer))
+                        if (newTimer != null)
                         {
-                            removedTimer.Dispose();
-                        }
-                        else
-                        {
-                            newTimer?.Dispose();
+                            _temporaryRuleTimers.TryRemove(new KeyValuePair<string, System.Threading.Timer>(ruleName, newTimer));
+                            newTimer.Dispose();
                         }
 
                         if (!ruleRemoved)
@@ -1491,17 +1520,28 @@ namespace MinimalFirewall
                     }
                 },
                 null,
-                duration,
+                Timeout.InfiniteTimeSpan,
                 Timeout.InfiniteTimeSpan);
 
-            _temporaryRuleTimers.AddOrUpdate(
-                ruleName,
-                newTimer,
-                (_, previousTimer) =>
-                {
-                    previousTimer.Dispose();
-                    return newTimer;
-                });
+            try
+            {
+                _temporaryRuleTimers.AddOrUpdate(
+                    ruleName,
+                    newTimer,
+                    (_, previousTimer) =>
+                    {
+                        previousTimer.Dispose();
+                        return newTimer;
+                    });
+                if (!newTimer.Change(duration, Timeout.InfiniteTimeSpan))
+                    throw new InvalidOperationException($"Could not start timer for temporary firewall rule '{ruleName}'.");
+            }
+            catch
+            {
+                _temporaryRuleTimers.TryRemove(new KeyValuePair<string, System.Threading.Timer>(ruleName, newTimer));
+                newTimer.Dispose();
+                throw;
+            }
         }
 
         private void CreateTemporaryAllowRule(string appPath, string serviceName, string direction, TimeSpan duration)
@@ -1824,18 +1864,27 @@ namespace MinimalFirewall
             }
         }
 
-        private void CreateSingleAdvancedRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes)
+        private void CreateSingleAdvancedRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes,
+            bool requireExactRule = false)
         {
+            requireExactRule |= vm.Type == RuleType.Wildcard;
             activityLogger.LogDebug($"[Rule Debug] Starting creation for rule: {vm.Name}");
 
             if (FwRuleType == null)
             {
-                activityLogger.LogDebug("[FATAL] Could not load HNetCfg.FWRule type. Firewall API unavailable.");
+                const string error = "Could not load HNetCfg.FWRule type. Firewall API unavailable.";
+                if (requireExactRule)
+                {
+                    throw new InvalidOperationException(error);
+                }
+
+                activityLogger.LogDebug($"[FATAL] {error}");
                 return;
             }
 
             var firewallRule = (INetFwRule2)Activator.CreateInstance(FwRuleType)!;
             bool ownershipTransferred = false;
+            string stage = "setting rule properties";
 
             try
             {
@@ -1913,14 +1962,16 @@ namespace MinimalFirewall
                     firewallRule.InterfaceTypes = "All";
                 }
 
-                FirewallRuleService.CreateRule(firewallRule);
+                stage = "checking or adding the rule in Windows Firewall";
+                // CreateRule releases the COM object even if it throws.
                 ownershipTransferred = true;
+                FirewallRuleService.CreateRule(firewallRule, requireExactRule);
 
                 activityLogger.LogChange("Advanced Rule Created", vm.Name);
             }
             catch (Exception ex)
             {
-                activityLogger.LogException($"[FATAL] CreateSingleAdvancedRule failed for '{vm.Name}'", ex);
+                activityLogger.LogException($"[FATAL] CreateSingleAdvancedRule failed for '{vm.Name}' while {stage}", ex);
                 throw;
             }
             finally
@@ -2074,9 +2125,11 @@ namespace MinimalFirewall
 
         public void UpdateWildcardRule(WildcardRule oldRule, WildcardRule newRule)
         {
-            _wildcardRuleService.UpdateRule(oldRule, newRule);
-            DeleteRulesForWildcard(oldRule);
-            activityLogger.LogChange("Wildcard Rule Updated", newRule.FolderPath);
+            if (_wildcardRuleService.UpdateRule(oldRule, newRule))
+            {
+                DeleteRulesForWildcard(oldRule);
+                activityLogger.LogChange("Wildcard Rule Updated", newRule.FolderPath);
+            }
         }
 
         public void RemoveWildcardRule(WildcardRule rule)
@@ -2099,43 +2152,35 @@ namespace MinimalFirewall
         {
             FirewallRuntime.EnsurePolicyWriter();
             if (rule == null ||
+                rule.IsIgnore ||
                 string.IsNullOrWhiteSpace(appPath) ||
                 !ParseActionString(
                     rule.Action,
                     out Actions action,
                     out Directions directions))
             {
-                return;
+                throw new ArgumentException("A wildcard definition, application path and action are required.");
             }
 
             if (!ValidationUtility.ValidatePortString(
                     rule.LocalPorts,
                     out string localPortError))
             {
-                activityLogger.LogDebug(
-                    $"[ApplyWildcardMatch] Invalid local ports " +
-                    $"'{rule.LocalPorts}': {localPortError}");
-                return;
+                throw new ArgumentException($"Invalid wildcard local ports '{rule.LocalPorts}': {localPortError}");
             }
 
             if (!ValidationUtility.ValidatePortString(
                     rule.RemotePorts,
                     out string remotePortError))
             {
-                activityLogger.LogDebug(
-                    $"[ApplyWildcardMatch] Invalid remote ports " +
-                    $"'{rule.RemotePorts}': {remotePortError}");
-                return;
+                throw new ArgumentException($"Invalid wildcard remote ports '{rule.RemotePorts}': {remotePortError}");
             }
 
             if (!ValidationUtility.ValidateAddressString(
                     rule.RemoteAddresses,
                     out string remoteAddressError))
             {
-                activityLogger.LogDebug(
-                    $"[ApplyWildcardMatch] Invalid remote addresses " +
-                    $"'{rule.RemoteAddresses}': {remoteAddressError}");
-                return;
+                throw new ArgumentException($"Invalid wildcard remote addresses '{rule.RemoteAddresses}': {remoteAddressError}");
             }
 
             appPath = PathResolver.NormalizePath(appPath);
@@ -2270,9 +2315,13 @@ namespace MinimalFirewall
         private static string NormalizeAny(string? value) =>
             IsAny(value) ? "*" : value!.Trim();
 
-        private static string GetWildcardDescription(WildcardRule rule) =>
-            $"{MFWConstants.WildcardDescriptionPrefix}" +
-            $"{GetWildcardKey(rule)}]";
+        private static string GetWildcardDescription(WildcardRule rule)
+        {
+            // Firewall descriptions cannot contain '|'. Keep the definition key case-insensitive.
+            byte[] key = Encoding.UTF8.GetBytes(GetWildcardKey(rule).ToUpperInvariant());
+            string hash = Convert.ToHexString(SHA256.HashData(key));
+            return $"{MFWConstants.WildcardDescriptionPrefix}v2:{hash}]";
+        }
 
         private static string GetWildcardKey(WildcardRule rule) =>
             string.Join(
@@ -2286,6 +2335,18 @@ namespace MinimalFirewall
                 NormalizeAny(rule.LocalPorts),
                 NormalizeAny(rule.RemotePorts),
                 NormalizeAny(rule.RemoteAddresses));
+
+        internal static bool IsOrphanedApplication(string? appPath)
+        {
+            if (string.IsNullOrEmpty(appPath) || appPath == "*" || appPath.StartsWith('@') ||
+                PathResolver.IsSystemApplication(appPath))
+                return false;
+
+            string expanded = Environment.ExpandEnvironmentVariables(appPath);
+            return !File.Exists(expanded) &&
+                !expanded.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) &&
+                !expanded.Contains("SystemApps", StringComparison.OrdinalIgnoreCase);
+        }
 
         public async Task<List<string>> CleanUpOrphanedRulesAsync(CancellationToken token, IProgress<int>? progress = null)
         {
@@ -2338,16 +2399,10 @@ namespace MinimalFirewall
                         break;
                     }
 
-                    string appPath = ApplicationName;
-
-                    if (!string.IsNullOrEmpty(appPath) && appPath != "*" && !appPath.StartsWith('@'))
+                    if (IsOrphanedApplication(ApplicationName))
                     {
-                        string expandedPath = Environment.ExpandEnvironmentVariables(appPath);
-                        if (!File.Exists(expandedPath) && !expandedPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) && !expandedPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase))
-                        {
-                            orphanedRuleNames.Add(Name);
-                            activityLogger.LogDebug($"Found orphaned rule '{Name}' for path: {expandedPath}");
-                        }
+                        orphanedRuleNames.Add(Name);
+                        activityLogger.LogDebug($"Found orphaned rule '{Name}' for path: {ApplicationName}");
                     }
 
                     processed++;

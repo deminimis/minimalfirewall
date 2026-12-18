@@ -37,6 +37,7 @@ namespace MinimalFirewall
         private readonly BlockingCollection<FirewallTask> _taskQueue = new(256);
         private readonly Task _worker;
         private readonly CancellationTokenSource _cancellationTokenSource = new();
+        private readonly CancellationToken _shutdownToken;
 
         // Dependencies
         private readonly FirewallActionsService _actionsService;
@@ -77,7 +78,33 @@ namespace MinimalFirewall
 
             _handlers = RegisterHandlers();
 
-            _worker = Task.Run(ProcessQueueAsync, _cancellationTokenSource.Token);
+            _shutdownToken = _cancellationTokenSource.Token;
+            _worker = Task.Run(ProcessQueueAsync, _shutdownToken);
+        }
+
+        internal Task<bool> ApplyWildcardMatchAsync(ApplyWildcardMatchPayload payload) =>
+            EnqueueAndWaitAsync(FirewallTaskType.ApplyWildcardMatch, payload, "Applying wildcard match...");
+
+        internal Task<bool> AddWildcardRuleAsync(WildcardRule rule) =>
+            EnqueueAndWaitAsync(FirewallTaskType.AddWildcardRule, rule, "Saving wildcard definition...");
+
+        private async Task<bool> EnqueueAndWaitAsync(FirewallTaskType taskType, object payload, string description)
+        {
+            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!EnqueueTask(new FirewallTask(taskType, payload, description) { Completion = completion }))
+            {
+                return false;
+            }
+
+            try
+            {
+                return await completion.Task.WaitAsync(_shutdownToken);
+            }
+            catch (Exception)
+            {
+                // Shutdown, or a failure the worker already recorded and logged.
+                return false;
+            }
         }
 
         public bool EnqueueTask(FirewallTask task)
@@ -90,6 +117,7 @@ namespace MinimalFirewall
             // IsAddingCompleted itself throws if Dispose() raced ahead; rely on catches.
             if (_isDisposed)
             {
+                task.Completion?.TrySetResult(false);
                 RecordOperationFailure(new ObjectDisposedException(nameof(BackgroundFirewallTaskService)));
                 return false;
             }
@@ -105,6 +133,7 @@ namespace MinimalFirewall
 
             if (!added)
             {
+                task.Completion?.TrySetResult(false);
                 Interlocked.Decrement(ref _outstandingWork);
                 SignalIdleIfQuiescent();
                 RecordOperationFailure(new InvalidOperationException("The firewall task queue is full or stopping. Retry the operation."));
@@ -230,10 +259,12 @@ namespace MinimalFirewall
                 // the decrement / idle signal at the bottom of this finally.
                 int queueCount = SafeQueueCount();
 
-                if (result.RequiresCacheInvalidation && queueCount == 0)
+                // A wildcard can add some concrete rules before a later rule fails.
+                if (task.TaskType == FirewallTaskType.ApplyWildcardMatch ||
+                    (result.RequiresCacheInvalidation && queueCount == 0))
                 {
                     _dataService.InvalidateRuleCache();
-                    _activityLogger.LogDebug($"[Cache] Invalidated MFW Rules cache after task batch completed.");
+                    _activityLogger.LogDebug("[Cache] Invalidated MFW Rules cache after rule changes.");
                 }
 
                 if (result.RequiresWildcardRefresh)
@@ -244,7 +275,7 @@ namespace MinimalFirewall
                 SafeInvoke(QueueCountChanged, queueCount);
                 Interlocked.Decrement(ref _outstandingWork);
                 SignalIdleIfQuiescent();
-                if (failure == null) task.Completion?.TrySetResult();
+                if (failure == null) task.Completion?.TrySetResult(true);
                 else task.Completion?.TrySetException(failure);
             }
         }

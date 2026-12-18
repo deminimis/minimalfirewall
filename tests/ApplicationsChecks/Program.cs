@@ -10,6 +10,15 @@ internal static class Program
         if (!string.Equals(Path.GetFileName(Environment.ProcessPath), "ApplicationsChecks.exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Run ApplicationsChecks.exe so its portable settings stay inside the test output directory.");
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "settings.json"), "{}");
+        if (!args.Contains("--columns"))
+        {
+            ConnectionEventChecks.RunAsync().GetAwaiter().GetResult();
+        }
+        if (args.Contains("--connection-events"))
+        {
+            return;
+        }
+
         Application.SetHighDpiMode(HighDpiMode.SystemAware);
         Application.EnableVisualStyles();
         if (args.Contains("--columns"))
