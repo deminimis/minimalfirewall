@@ -50,7 +50,7 @@ namespace MinimalFirewall
         public event Action? SystemChangesUpdated;
         public event Action<PendingConnectionViewModel>? PopupRequired;
         public event Action<FirewallRuleChange>? RulePopupRequired;
-        public event Action<PendingConnectionViewModel>? DashboardActionProcessed;
+        public event Action<PendingConnectionViewModel, bool>? DashboardActionProcessed;
         public event Action<string>? StatusTextChanged;
 
         public MainViewModel(
@@ -443,26 +443,6 @@ namespace MinimalFirewall
 
         public void AddPendingConnection(PendingConnectionViewModel pending)
         {
-            var matchingRule = _wildcardRuleService.Match(pending.AppPath);
-            if (matchingRule != null)
-            {
-                if (matchingRule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase))
-                {
-                    var payload = new ApplyApplicationRulePayload
-                    {
-                        AppPaths = [pending.AppPath],
-                        Action = matchingRule.Action,
-                        WildcardSourcePath = matchingRule.FolderPath
-                    };
-                    _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, payload, "Applying wildcard match..."));
-                    return;
-                }
-                if (matchingRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-            }
-
             bool alreadyPending = PendingConnections.Any(p => p.AppPath.Equals(pending.AppPath, StringComparison.OrdinalIgnoreCase));
             if (!alreadyPending)
             {
@@ -472,16 +452,19 @@ namespace MinimalFirewall
 
         public void ProcessDashboardAction(PendingConnectionViewModel pending, string decision, bool trustPublisher = false)
         {
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
-
-            // Release the lock 
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            bool systemIcmp = SystemIcmpv6Rule.AppliesTo(pending);
+            if (!systemIcmp)
+            {
+                _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            }
 
             var payload = new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, TrustPublisher = trustPublisher };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing: {decision} {pending.FileName}"));
             PendingConnections.Remove(pending);
 
-            if (!pending.IsWsl && (decision == "Allow" || decision == "Block"))
+            // A scoped System rule must not appear as a blanket program rule.
+            if (!systemIcmp && !pending.IsWsl && (decision == "Allow" || decision == "Block"))
             {
                 string action = $"{decision} ({pending.Direction})";
                 FirewallActionsService.ParseActionString(action, out Actions parsedAction, out Directions parsedDirection);
@@ -516,7 +499,8 @@ namespace MinimalFirewall
                 AddRuleAndRefresh(newAggregatedRule);
             }
 
-            DashboardActionProcessed?.Invoke(pending);
+            // Closing a matching popup must not enqueue a second, app-wide Ignore.
+            DashboardActionProcessed?.Invoke(pending, systemIcmp);
         }
 
         public bool ToggleLockdownMode()
@@ -535,19 +519,23 @@ namespace MinimalFirewall
             {
                 _eventListenerService.Stop();
 
-                // Clear pending notifications when unlocked. WSL questions do not depend on
-                // Lockdown and opensnitchd still waits for them, so they stay.
-                void clearWindowsPending()
+                // Also close open and queued popups; opensnitchd still waits for an answer to its questions.
+                void dismissPending()
                 {
-                    foreach (var p in PendingConnections.Where(p => !p.IsWsl).ToList()) PendingConnections.Remove(p);
+                    foreach (var pending in PendingConnections.ToList())
+                    {
+                        AnswerWslWithoutLockdown(pending, lockedDown: false);
+                        PendingConnections.Remove(pending);
+                        DashboardActionProcessed?.Invoke(pending, true);
+                    }
                 }
                 if (_uiContext != null)
                 {
-                    _uiContext.Post(_ => clearWindowsPending(), null);
+                    _uiContext.Post(_ => dismissPending(), null);
                 }
                 else
                 {
-                    clearWindowsPending();
+                    dismissPending();
                 }
             }
 
@@ -556,13 +544,17 @@ namespace MinimalFirewall
 
         public void ProcessTemporaryDashboardAction(PendingConnectionViewModel pending, string decision, TimeSpan duration)
         {
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, duration);
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            bool systemIcmp = SystemIcmpv6Rule.AppliesTo(pending);
+            if (!systemIcmp)
+            {
+                _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, duration);
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+            }
 
             var payload = new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, Duration = duration };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing Temp: {pending.FileName}"));
             PendingConnections.Remove(pending);
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, systemIcmp);
         }
 
         public async Task ScanForSystemChangesAsync(CancellationToken token, IProgress<int>? progress = null)
@@ -933,7 +925,17 @@ namespace MinimalFirewall
                 pending.WslReply!(wildcard.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "BlockOnce" : "AllowOnce", default);
                 return;
             }
+            if (AnswerWslWithoutLockdown(pending, IsLockedDown)) return;
             OnPendingConnectionDetected(pending);
+        }
+
+        // Without Lockdown everything without a block rule may connect, so opensnitchd gets an answer and the
+        // user no question. "Once" saves no rule: the program is asked about again when Lockdown is back on.
+        public static bool AnswerWslWithoutLockdown(PendingConnectionViewModel pending, bool lockedDown)
+        {
+            if (lockedDown || pending.WslReply == null) return false;
+            pending.WslReply("AllowOnce", default);
+            return true;
         }
 
         private void OnPendingConnectionDetected(PendingConnectionViewModel pending)
@@ -963,6 +965,13 @@ namespace MinimalFirewall
                     }
 
                     ReportedBlockedAttempts.Add(pending);
+                }
+
+                if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
+                {
+                    pending.WslReply?.Invoke("Ignore", default);
+                    _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                    return;
                 }
 
                 bool alreadyPending = PendingConnections.Any(existing =>
@@ -1039,33 +1048,61 @@ namespace MinimalFirewall
             var newAggregatedRule = CreateAggregatedRuleFromAdvancedRule(vm);
             AddRuleAndRefresh(newAggregatedRule);
 
-            DashboardActionProcessed?.Invoke(pending);
+            DashboardActionProcessed?.Invoke(pending, false);
         }
 
-        public void CreateWildcardRule(PendingConnectionViewModel pending, WildcardRule newRule)
+        public async Task<bool> CreateWildcardRuleAsync(
+            PendingConnectionViewModel pending,
+            WildcardRule newRule)
         {
             if (pending.IsWsl)
             {
                 // Wildcard folders are Windows paths; apply the decision to the WSL program only.
                 ProcessDashboardAction(pending, newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow");
-                return;
+                return true;
             }
-            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(5));
-            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
 
-            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, newRule));
-
-            string decision = newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow";
-            var allowPayload = new ProcessPendingConnectionPayload
+            if (newRule.IsIgnore)
             {
-                PendingConnection = pending,
-                Decision = decision,
-                Duration = default,
-                TrustPublisher = false
-            };
-            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, allowPayload));
+                if (!await _backgroundTaskService.AddWildcardRuleAsync(newRule))
+                {
+                    return false;
+                }
 
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                PendingConnections.Remove(pending);
+                DashboardActionProcessed?.Invoke(pending, true);
+                return true;
+            }
+
+            _backgroundTaskService.EnqueueTask(
+                new FirewallTask(
+                    FirewallTaskType.AddWildcardRule,
+                    newRule,
+                    "Saving wildcard definition..."));
+
+            if (newRule.Action.StartsWith(
+                    "Allow",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                bool applied = await _backgroundTaskService.ApplyWildcardMatchAsync(new ApplyWildcardMatchPayload
+                {
+                    AppPath = pending.AppPath,
+                    ServiceName = pending.ServiceName,
+                    Rule = newRule
+                });
+
+                if (!applied)
+                {
+                    return false;
+                }
+            }
+
+            _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, TimeSpan.FromSeconds(10));
+            _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
             PendingConnections.Remove(pending);
+            DashboardActionProcessed?.Invoke(pending, false);
+            return true;
         }
 
         private HashSet<RuleType> GetCurrentRuleTypeFilters()

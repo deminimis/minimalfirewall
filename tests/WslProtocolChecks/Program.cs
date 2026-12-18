@@ -39,6 +39,13 @@ Check(OpenSnitchProtocol.MapDecision("Allow", default) == ("allow", "always"), "
 Check(OpenSnitchProtocol.MapDecision("Block", default) == ("deny", "always"), "Block must save a permanent deny rule");
 Check(OpenSnitchProtocol.MapDecision("TemporaryAllow", TimeSpan.FromMinutes(5)) == ("allow", "300s"), "a temporary allow must use an opensnitch duration");
 Check(OpenSnitchProtocol.MapDecision("Ignore", default) == ("deny", "once"), "Ignore must deny this connection only");
+Check(OpenSnitchProtocol.MapDecision("AllowOnce", default) == ("allow", "once"), "AllowOnce must not save a rule");
+
+string? answer = null;
+var question = new PendingConnectionViewModel { AppPath = @"\\wsl.localhost\Ubuntu\usr\bin\curl", Direction = "Outgoing", WslReply = (decision, _) => answer = decision };
+Check(!MainViewModel.AnswerWslWithoutLockdown(question, lockedDown: true) && answer == null, "Lockdown must leave the WSL question to the user");
+Check(MainViewModel.AnswerWslWithoutLockdown(question, lockedDown: false) && answer == "AllowOnce", "without Lockdown a WSL connection must be allowed without a prompt");
+Check(!MainViewModel.AnswerWslWithoutLockdown(new PendingConnectionViewModel { AppPath = @"C:\app.exe", Direction = "Outgoing" }, lockedDown: false), "Windows connections must not be answered as WSL questions");
 
 string curl = OpenSnitchProtocol.RuleName("/usr/bin/curl");
 Check(curl.StartsWith("mfw-usr-bin-curl-", StringComparison.Ordinal), "a rule name must stay readable");
