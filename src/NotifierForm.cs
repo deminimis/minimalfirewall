@@ -155,10 +155,9 @@ namespace MinimalFirewall
 
             if (pending.IsWsl)
             {
-                // opensnitchd holds the connection until a decision; Windows publisher and wildcard rules do not apply.
+                // opensnitchd holds the connection until a decision; Windows publisher rules do not apply.
                 Text = "WSL Connection";
                 infoLabel.Text = $"WSL program waiting for a {pending.Direction} connection to {pending.RemoteAddress}:{pending.RemotePort}:";
-                createWildcardButton.Visible = false;
                 trustPublisherCheckBox.Visible = false;
             }
         }

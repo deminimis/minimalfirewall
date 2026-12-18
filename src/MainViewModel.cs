@@ -923,8 +923,8 @@ namespace MinimalFirewall
             // Wildcard rules also match \\wsl.localhost paths; answer opensnitchd instead of
             // creating a Windows rule, which would leave the daemon waiting and then allow.
             // OpenSnitch only asks about outbound connections, so an inbound-only wildcard does not apply.
-            var wildcard = _wildcardRuleService.Match(pending.AppPath);
-            if (wildcard != null && !(wildcard.Action.Contains("Inbound", StringComparison.OrdinalIgnoreCase)))
+            var wildcard = _wildcardRuleService.MatchOutbound(pending);
+            if (wildcard != null)
             {
                 pending.WslReply!(wildcard.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "BlockOnce" : "AllowOnce", default);
                 return;
@@ -1061,8 +1061,15 @@ namespace MinimalFirewall
         {
             if (pending.IsWsl)
             {
-                // Wildcard folders are Windows paths; apply the decision to the WSL program only.
-                ProcessDashboardAction(pending, newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow");
+                if (!await _backgroundTaskService.AddWildcardRuleAsync(newRule))
+                {
+                    return false;
+                }
+
+                PendingConnections.Remove(pending);
+                DashboardActionProcessed?.Invoke(pending, true);
+                // The saved wildcard answers opensnitchd; if its limits exclude this connection, the user is asked again.
+                AddWslPendingConnection(pending);
                 return true;
             }
 
