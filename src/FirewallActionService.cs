@@ -2286,7 +2286,10 @@ namespace MinimalFirewall
                 return false;
 
             string expanded = Environment.ExpandEnvironmentVariables(appPath);
-            return !File.Exists(expanded) &&
+            // An unavailable drive or share (USB disk, network share at logon) is not proof the file is gone.
+            string? root = Path.GetPathRoot(expanded);
+            return !string.IsNullOrEmpty(root) && Directory.Exists(root) &&
+                !File.Exists(expanded) &&
                 !expanded.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) &&
                 !expanded.Contains("SystemApps", StringComparison.OrdinalIgnoreCase);
         }

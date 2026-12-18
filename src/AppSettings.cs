@@ -38,6 +38,7 @@ namespace MinimalFirewall
         private bool _autoAllowWhitelistedPublishers = false;
         private bool _autoAllowSystemSignedApps = false;
         private bool _alertOnForeignRules = true;
+        private bool _autoCleanUpOrphanedRules;
         private string _searchEngine = "Google";
         private bool _filterPrograms = true;
         private bool _filterServices = true;
@@ -96,6 +97,10 @@ namespace MinimalFirewall
         public bool AlertOnForeignRules
         {
             get => _alertOnForeignRules; set => SetField(ref _alertOnForeignRules, value);
+        }
+        public bool AutoCleanUpOrphanedRules
+        {
+            get => _autoCleanUpOrphanedRules; set => SetField(ref _autoCleanUpOrphanedRules, value);
         }
         public string SearchEngine { get => _searchEngine; set => SetField(ref _searchEngine, value); }
         public bool FilterPrograms { get => _filterPrograms; set => SetField(ref _filterPrograms, value); }
