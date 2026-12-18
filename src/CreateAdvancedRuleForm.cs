@@ -73,7 +73,11 @@ namespace MinimalFirewall
             Text = "Edit Advanced Rule";
 
             bothDirRadioButton.Enabled = false;
-            bothDirRadioButton.Text = "Both (create a new rule to use both directions)";
+            // Editing cannot turn one Windows Firewall rule into two directional rules.
+            bothDirRadioButton.Text = "Both (new rule only)";
+            toolTip1.SetToolTip(
+                bothDirRadioButton,
+                "Both directions is available only when creating a new rule.");
 
             PopulateFormFromRule(ruleToEdit);
         }
