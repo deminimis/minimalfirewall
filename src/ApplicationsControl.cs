@@ -1,5 +1,6 @@
 using System.Collections.Specialized;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using DarkModeForms;
 using MinimalFirewall.TypedObjects;
@@ -101,6 +102,9 @@ public sealed class ApplicationsControl : UserControl
         Text = "Delete &all rules for this application…",
         AutoSize = true
     };
+    private readonly ThemedButton _searchOnline = new() { Text = "Search &online", AutoSize = true };
+    private readonly ThemedButton _virusTotal = new() { Text = "Check on &VirusTotal", AutoSize = true };
+    private bool _selectedFileExists;
 
     private MainViewModel _viewModel = null!;
     private AppSettings _settings = null!;
@@ -109,8 +113,9 @@ public sealed class ApplicationsControl : UserControl
     private BackgroundFirewallTaskService _backgroundTaskService = null!;
     private bool _updating;
     private bool _busy;
+    private bool _hashing;
 
-    
+
 
     public ApplicationsControl()
     {
@@ -236,13 +241,21 @@ public sealed class ApplicationsControl : UserControl
             Dock = DockStyle.Fill,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 1,
+            ColumnCount = 3,
             Margin = new Padding(0, 8, 0, 8)
         };
         identity.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        identity.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        identity.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         identity.Controls.Add(_identity, 0, 0);
+        identity.SetColumnSpan(_identity, 3);
         identity.Controls.Add(_publisher, 0, 1);
         identity.Controls.Add(_signature, 0, 2);
+        // Beside the two metadata lines, so the buttons add no height and the grid keeps its rows at large text sizes.
+        identity.Controls.Add(_searchOnline, 1, 1);
+        identity.Controls.Add(_virusTotal, 2, 1);
+        identity.SetRowSpan(_searchOnline, 2);
+        identity.SetRowSpan(_virusTotal, 2);
 
         _bothAction.Items.AddRange(["Allow", "Block"]);
         _bothAction.SelectedIndex = 0;
@@ -295,6 +308,15 @@ public sealed class ApplicationsControl : UserControl
         layout.Controls.Add(_replacementScope, 0, 5);
         layout.Controls.Add(actions, 0, 6);
         Controls.Add(layout);
+        // Large text in a small window leaves the grids no room for a row: keep them a minimum height and scroll the view.
+        AutoScroll = true;
+        layout.Layout += (_, _) =>
+        {
+            int[] heights = layout.GetRowHeights();
+            if (heights.Length < 5) return;
+            int minimum = heights.Sum() - heights[2] - heights[4] + 12 * (layout.Font.Height + 8);
+            if (AutoScrollMinSize.Height != minimum) AutoScrollMinSize = new Size(0, minimum);
+        };
 
         _search.AccessibleName = "Search applications";
         _filter.AccessibleName = "Filter applications";
@@ -315,6 +337,10 @@ public sealed class ApplicationsControl : UserControl
             "Delete one selected application rule";
         _deleteAllApplicationRules.AccessibleName =
             "Delete every firewall rule for the selected application";
+        _searchOnline.AccessibleName =
+            "Search online for information about the selected application";
+        _virusTotal.AccessibleName =
+            "Check the selected application hash on VirusTotal";
 
         _search.TextChanged += (_, _) => RefreshApplications();
         _filter.SelectedIndexChanged += (_, _) => RefreshApplications();
@@ -353,6 +379,8 @@ public sealed class ApplicationsControl : UserControl
                     await DeleteSelectedRuleAsync();
                 _deleteAllApplicationRules.Click += async (_, _) =>
                     await DeleteAllApplicationRulesAsync();
+        _searchOnline.Click += (_, _) => SearchOnline();
+        _virusTotal.Click += async (_, _) => await CheckVirusTotalAsync();
 
         _applications.CellFormatting += (_, e) =>
         {
@@ -408,7 +436,7 @@ public sealed class ApplicationsControl : UserControl
         }
 
         _applications.Columns["Icon"]!.Visible =
-    _settings.ShowAppIcons;
+            DataGridViewHelper.IsIconColumnVisible(_settings, _settings.ApplicationsColumns, "Icon");
 
         var entries = ApplicationEntry.Build(
                 _viewModel.ApplicationRules,
@@ -424,23 +452,16 @@ public sealed class ApplicationsControl : UserControl
 
     internal void InitializeColumnSettings(AppSettings settings)
     {
-        _applications.AllowUserToOrderColumns = true;
-
-        DataGridViewHelper.RestoreColumnSettings(
-            _applications,
-            settings.ApplicationsColumns);
-
-        _applications.ColumnWidthChanged += (_, _) =>
-            DataGridViewHelper.SaveColumnSettings(
-                _applications,
-                settings.ApplicationsColumns,
-                settings);
-
-        _applications.ColumnDisplayIndexChanged += (_, _) =>
-            DataGridViewHelper.SaveColumnSettings(
-                _applications,
-                settings.ApplicationsColumns,
-                settings);
+        foreach (var (grid, columns) in new[]
+        {
+            (_applications, settings.ApplicationsColumns), (_rules, settings.ApplicationRulesColumns),
+            (_attempts, settings.ApplicationAttemptsColumns)
+        })
+        {
+            DataGridViewHelper.RestoreColumnSettings(grid, columns, settings);
+            grid.ColumnWidthChanged += (_, _) => DataGridViewHelper.SaveColumnSettings(grid, columns, settings);
+            grid.ColumnDisplayIndexChanged += (_, _) => DataGridViewHelper.SaveColumnSettings(grid, columns, settings);
+        }
     }
 
     internal void DisplayApplications(List<ApplicationEntry> entries)
@@ -492,11 +513,17 @@ public sealed class ApplicationsControl : UserControl
                 var row =
                     _applications.Rows[Math.Max(0, selectedIndex)];
 
-                _applications.CurrentCell =
+                DataGridViewCell? targetCell =
                     selectedColumn != null &&
+                    _applications.Columns.Contains(selectedColumn) &&
                     _applications.Columns[selectedColumn]!.Visible
                         ? row.Cells[selectedColumn]
                         : FirstVisibleCell(row);
+
+                if (targetCell != null)
+                {
+                    _applications.CurrentCell = targetCell;
+                }
 
                 row.Selected = true;
 
@@ -505,13 +532,17 @@ public sealed class ApplicationsControl : UserControl
                         firstDisplayedPath,
                         StringComparison.OrdinalIgnoreCase));
 
-                _applications.FirstDisplayedScrollingRowIndex =
-                    topIndex >= 0
-                        ? topIndex
-                        : Math.Clamp(
-                            firstDisplayedIndex,
-                            0,
-                            entries.Count - 1);
+                // A grid too short to show one row (small window, large text) throws on scroll.
+                if (_applications.DisplayedRowCount(true) > 0)
+                {
+                    _applications.FirstDisplayedScrollingRowIndex =
+                        topIndex >= 0
+                            ? topIndex
+                            : Math.Clamp(
+                                firstDisplayedIndex,
+                                0,
+                                entries.Count - 1);
+                }
 
                 _applications.HorizontalScrollingOffset =
                     horizontalOffset;
@@ -608,7 +639,7 @@ public sealed class ApplicationsControl : UserControl
 
                 _rules.CurrentCell = FirstVisibleCell(row);
 
-                if (_rules.Rows.Count > 0)
+                if (_rules.Rows.Count > 0 && _rules.DisplayedRowCount(true) > 0)
                 {
                     _rules.FirstDisplayedScrollingRowIndex =
                         Math.Clamp(
@@ -628,25 +659,129 @@ public sealed class ApplicationsControl : UserControl
             .OrderByDescending(attempt =>
                 attempt.ObservedAt)
             .ToList() ?? []);
+        // Checked once per selection: rules can target executables that no longer exist.
+        _selectedFileExists = entry != null && File.Exists(entry.AppPath);
     }
 
     private void UpdateActions()
     {
-        bool hasApplication =
-            !_busy && SelectedApplication != null;
+        bool hasApplication = !_busy && SelectedApplication != null;
+        // OpenSnitch rules have no Windows rule definition to edit or delete here.
+        bool hasRule = !_busy && SelectedRule is { IsWsl: false };
 
         _replaceOutboundAllow.Enabled = hasApplication;
         _replaceInboundBlock.Enabled = hasApplication;
         _replaceBoth.Enabled = hasApplication;
         _bothAction.Enabled = hasApplication;
+        _editSelectedRule.Enabled = hasRule;
+        _deleteSelectedRule.Enabled = hasRule;
+        _deleteAllApplicationRules.Enabled = hasApplication;
+        _searchOnline.Enabled = hasApplication;
+        _virusTotal.Enabled =
+            hasApplication &&
+            !_hashing &&
+            _selectedFileExists;
+    }
 
-        // OpenSnitch rules have no Windows rule definition to edit or delete here.
-        _editSelectedRule.Enabled =
-        !_busy && SelectedRule is { IsWsl: false };
-            _deleteSelectedRule.Enabled =
-                !_busy && SelectedRule is { IsWsl: false };
-            _deleteAllApplicationRules.Enabled =
-                hasApplication;
+    // Sends only the SHA-256 hash; VirusTotal may offer an upload when the hash is unknown.
+    private async Task CheckVirusTotalAsync()
+    {
+        if (_hashing ||
+            SelectedApplication is not { } entry ||
+            !File.Exists(entry.AppPath))
+        {
+            return;
+        }
+
+        _hashing = true;
+        UpdateActions();
+
+        try
+        {
+            string hash =
+                await SystemDiscoveryService.CalculateSHA256Async(
+                    entry.AppPath);
+
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            if (string.IsNullOrEmpty(hash))
+            {
+                Messenger.MessageBox(
+                    "Could not calculate the file's SHA-256 hash.",
+                    "VirusTotal",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error,
+                    pIsDarkMode: Theme.Colors.Surface.R < 128);
+                return;
+            }
+
+            OpenWebUrl(
+                $"https://www.virustotal.com/gui/file/{hash}",
+                "VirusTotal");
+        }
+        catch (Exception ex)
+        {
+            if (!IsDisposed && !Disposing)
+            {
+                Debug.WriteLine(
+                    $"[WARN] ApplicationsControl could not calculate the file hash: {ex.Message}");
+
+                Messenger.MessageBox(
+                    "Could not calculate the file's SHA-256 hash.\r\n\r\n" +
+                    ex.Message,
+                    "VirusTotal",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error,
+                    pIsDarkMode: Theme.Colors.Surface.R < 128);
+            }
+        }
+        finally
+        {
+            _hashing = false;
+
+            if (!IsDisposed && !Disposing)
+            {
+                UpdateActions();
+            }
+        }
+    }
+
+    private void SearchOnline()
+    {
+        if (SelectedApplication is { } entry)
+        {
+            OpenWebUrl(
+                NotifierForm.BuildSearchUrl(
+                    entry.AppPath,
+                    _settings.SearchEngine),
+                "the web search");
+        }
+    }
+
+    private void OpenWebUrl(string url, string description)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(url)
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine(
+                $"[WARN] ApplicationsControl could not open {description}: {ex.Message}");
+
+            Messenger.MessageBox(
+                $"Could not open {description}.\r\n\r\n{ex.Message}",
+                "Open link",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error,
+                pIsDarkMode: Theme.Colors.Surface.R < 128);
+        }
     }
 
     private async Task ReplaceApplicationRulesAsync(

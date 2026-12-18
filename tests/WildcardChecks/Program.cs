@@ -1,4 +1,5 @@
 using MinimalFirewall;
+using System.Reflection;
 
 int failures = 0;
 
@@ -42,6 +43,112 @@ Suggest(@"D:\1.0\app.exe", @"D:\1.0");
 // Never suggest a shared system folder such as Program Files.
 string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
 Suggest(Path.Combine(programFiles, "1.2.3", "app.exe"), Path.Combine(programFiles, "1.2.3"));
+
+void Expect(bool condition, string message)
+{
+    if (!condition)
+    {
+        failures++;
+        Console.Error.WriteLine($"FAIL {message}");
+    }
+}
+
+var wildcard = new WildcardRule
+{
+    FolderPath = @"C:\Program Files\WindowsApps\Example.Runtime.*\dependencies\native\git\ucrt64\bin",
+    ExeName = "git-remote-https.exe",
+    Action = "Allow (Outbound)"
+};
+
+var getDescription = typeof(FirewallActionsService)
+    .GetMethod("GetWildcardDescription", BindingFlags.NonPublic | BindingFlags.Static)!
+    .CreateDelegate<Func<WildcardRule, string>>();
+string description = getDescription(wildcard);
+Expect(description.StartsWith(MFWConstants.WildcardDescriptionPrefix) && !description.Contains('|'),
+    "A generated rule must keep its wildcard tag without using forbidden description characters.");
+wildcard.FolderPath = wildcard.FolderPath.ToLowerInvariant();
+Expect(getDescription(wildcard) == description, "Changing path casing must preserve the deletion tag.");
+wildcard.RemotePorts = "443";
+Expect(getDescription(wildcard) != description, "Different scopes in the same folder must have different deletion tags.");
+
+// Invalid ports fail before any firewall write. The awaiting caller must see that failure.
+wildcard.RemotePorts = "invalid";
+var logger = new UserActivityLogger();
+var data = new FirewallDataService(null!, null!, null!, null!);
+using var actions = new FirewallActionsService(null!, logger, null!, null!, null!, null!, data);
+using var worker = new BackgroundFirewallTaskService(actions, logger, null!, data);
+var applyMatch = typeof(BackgroundFirewallTaskService)
+    .GetMethod("ApplyWildcardMatchAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+    .CreateDelegate<Func<ApplyWildcardMatchPayload, Task<bool>>>(worker);
+var payload = new ApplyWildcardMatchPayload { AppPath = @"C:\Fixture\git-remote-https.exe", Rule = wildcard };
+Expect(!await applyMatch(payload).WaitAsync(TimeSpan.FromSeconds(5)),
+    "A failed wildcard write must report failure to the caller.");
+Expect(worker.TakeLastOperationFailure() is ArgumentException, "The queue must retain the operation error.");
+worker.Dispose();
+Expect(!await applyMatch(payload).WaitAsync(TimeSpan.FromSeconds(5)),
+    "A wildcard rejected by the queue must report failure to the caller.");
+
+// Use an isolated config to check compatibility and expiry without touching the active firewall.
+var testDirectory = Directory.CreateTempSubdirectory("mfw-wildcard-checks-");
+try
+{
+    string configPath = Path.Combine(testDirectory.FullName, "wildcard_rules.json");
+    File.WriteAllText(configPath, """
+        [{"FolderPath":"C:\\Fixture","ExeName":"tool*.exe","Action":"Allow (Outbound)"}]
+        """);
+    var constructor = typeof(WildcardRuleService).GetConstructor(
+        BindingFlags.Instance | BindingFlags.NonPublic, [typeof(string)])!;
+    WildcardRuleService OpenRules() => (WildcardRuleService)constructor.Invoke([configPath]);
+    var shouldIgnore = typeof(WildcardRuleService)
+        .GetMethod("ShouldIgnoreNotification", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .CreateDelegate<Func<WildcardRuleService, string, bool>>();
+    var ignoreRule = new WildcardRule
+    {
+        FolderPath = @"C:\Fixture",
+        ExeName = "tool*.exe",
+        Action = "Ignore",
+        IgnoreUntil = DateTimeOffset.UtcNow.AddMinutes(10)
+    };
+    const string matchingApp = @"C:\Fixture\bin\Tool-new.exe";
+
+    using (var rules = OpenRules())
+    {
+        Expect(rules.Match(matchingApp)?.Action == "Allow (Outbound)", "A legacy wildcard must still match.");
+        Expect(!shouldIgnore(rules, matchingApp), "A legacy wildcard must never mute notifications.");
+        rules.AddRule(ignoreRule);
+    }
+
+    using (var rules = OpenRules())
+    {
+        Expect(shouldIgnore(rules, matchingApp), "An active wildcard Ignore must survive a reload.");
+        Expect(!shouldIgnore(rules, @"C:\Fixture\other.exe"), "Ignore must respect the executable pattern.");
+        Expect(!shouldIgnore(rules, @"C:\FixtureOther\tool.exe"), "Ignore must respect folder boundaries.");
+        Expect(rules.Match(matchingApp)?.Action == "Allow (Outbound)", "Ignore must not replace an Allow or Block match.");
+
+        var stored = rules.GetRules().Single(rule => rule.Action == "Ignore");
+        var expiredRule = new WildcardRule
+        {
+            FolderPath = stored.FolderPath,
+            ExeName = stored.ExeName,
+            Action = stored.Action,
+            IgnoreUntil = DateTimeOffset.UtcNow.AddSeconds(-1)
+        };
+        Expect(rules.UpdateRule(stored, expiredRule), "Editing an Ignore must update its expiry.");
+        Expect(!shouldIgnore(rules, matchingApp), "An expired wildcard Ignore must stop muting notifications.");
+        rules.AddRule(ignoreRule);
+        Expect(shouldIgnore(rules, matchingApp) && rules.GetRules().Count == 2,
+            "Adding the same Ignore again must renew it without duplicating the definition.");
+    }
+
+    using var ignoreOnly = OpenRules();
+    ignoreOnly.RemoveRule(ignoreOnly.GetRules().Single(rule => rule.Action == "Allow (Outbound)"));
+    Expect(ignoreOnly.Match(matchingApp) == null && shouldIgnore(ignoreOnly, matchingApp),
+        "An Ignore-only match must never be returned for Windows Firewall rule creation.");
+}
+finally
+{
+    testDirectory.Delete(recursive: true);
+}
 
 Console.WriteLine(failures == 0 ? "Wildcard checks passed." : $"{failures} wildcard check(s) failed.");
 return failures == 0 ? 0 : 1;

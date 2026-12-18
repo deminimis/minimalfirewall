@@ -8,6 +8,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Diagnostics;
 using System;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 
 namespace MinimalFirewall
 {
@@ -25,6 +28,7 @@ namespace MinimalFirewall
         private const string ServicesCacheKey = "ServicesList";
         private const string AllFirewallRulesCacheKey = "AllFirewallRulesList";
         private const string AggregatedRulesCacheKey = "AggregatedRulesList";
+        private const string EventMatchRulesCacheKey = "EventMatchRulesList";
         private static readonly char[] _separators = [',', ' '];
 
         public void ClearAggregatedRulesCache()
@@ -36,6 +40,7 @@ namespace MinimalFirewall
         {
             _localCache.Remove(AllFirewallRulesCacheKey);
             _localCache.Remove(AggregatedRulesCacheKey);
+            _localCache.Remove(EventMatchRulesCacheKey);
         }
 
         public List<ServiceViewModel> GetCachedServicesWithExePaths()
@@ -127,6 +132,29 @@ namespace MinimalFirewall
             }
 
             return result;
+        }
+
+        private async Task<List<AdvancedRuleViewModel>>
+             GetEventMatchRulesAsync()
+        {
+            if (_localCache.TryGetValue(
+                    EventMatchRulesCacheKey,
+                    out List<AdvancedRuleViewModel>? cached) &&
+                cached != null)
+            {
+                return cached;
+            }
+
+            List<AdvancedRuleViewModel> rules =
+                await FetchAllFirewallRulesAsync(
+                    CancellationToken.None);
+
+            _localCache.Set(
+                EventMatchRulesCacheKey,
+                rules,
+                TimeSpan.FromSeconds(15));
+
+            return rules;
         }
 
         private static string NormalizeRuleKey(string? value)
@@ -416,82 +444,105 @@ namespace MinimalFirewall
 
         private static string GetStr(string? val, string def) => string.IsNullOrEmpty(val) ? def : val;
 
-        public async Task<firewallRulestatus> CheckfirewallRulestatusAsync(string appPath, string serviceName, string direction)
+        public async Task<firewallRulestatus> CheckfirewallRulestatusAsync(
+          PendingConnectionViewModel pending)
         {
-            if (!Enum.TryParse<Directions>(direction, true, out var dirEnum))
+            if (!Enum.TryParse<Directions>(
+                    pending.Direction,
+                    true,
+                    out var eventDirection) ||
+                eventDirection is not
+                    (Directions.Incoming or Directions.Outgoing))
             {
+                Debug.WriteLine(
+                    $"[CheckMfwRuleStatus] Invalid direction: {pending.Direction}");
                 return firewallRulestatus.None;
             }
 
-            string normalizedAppPath = string.IsNullOrEmpty(appPath) ? string.Empty : PathResolver.NormalizePath(appPath);
-            var serviceNamesSet = string.IsNullOrEmpty(serviceName)
-                 ? null
-                : new HashSet<string>(serviceName.Split(_separators, StringSplitOptions.RemoveEmptyEntries), StringComparer.OrdinalIgnoreCase);
-
-            var firewallRules = await GetAllFirewallRulesAsync(CancellationToken.None);
-
-            if (firewallRules == null)
+            if (!int.TryParse(pending.Protocol, out int eventProtocol) ||
+                eventProtocol is < 0 or > 255)
             {
-                Debug.WriteLine("[ERROR] CheckfirewallRulestatus: GetAllFirewallRulesAsync() returned null unexpectedly.");
+                Debug.WriteLine(
+                    $"[CheckMfwRuleStatus] Invalid protocol: {pending.Protocol}");
                 return firewallRulestatus.None;
             }
+
+            string eventApp = string.IsNullOrWhiteSpace(pending.AppPath)
+                ? string.Empty
+                : PathResolver.NormalizePath(pending.AppPath);
+
+            HashSet<string>? eventServices = GetEventServices(
+                pending.ServiceName);
+
+            List<AdvancedRuleViewModel> rules =
+                 await GetEventMatchRulesAsync();        
 
             bool foundAllow = false;
-            bool foundBlock = false;
+            int? activeProfiles = null;
 
-            bool eventHasService = serviceNamesSet != null && serviceNamesSet.Count > 0;
-            bool eventHasApp = !string.IsNullOrEmpty(normalizedAppPath);
-
-            foreach (var rule in firewallRules)
+            foreach (AdvancedRuleViewModel rule in rules)
             {
-                if (rule == null)
+                if (!RuleTargetMatches(
+                        rule,
+                        eventApp,
+                        eventServices) ||
+                    !rule.IsEnabled ||
+                    !rule.Direction.HasFlag(eventDirection) ||
+                    !ProtocolMatches(rule.Protocol, eventProtocol) ||
+                    !RuleRestrictionsCoverEvent(
+                        rule,
+                        pending,
+                        eventProtocol))
                 {
                     continue;
                 }
 
-                if (!rule.Direction.HasFlag(dirEnum))
+                if (!RuleCanBeProvenFrom5157(rule, eventProtocol))
                 {
                     continue;
                 }
 
-                bool ruleHasService = !string.IsNullOrEmpty(rule.ServiceName) && rule.ServiceName != "*";
-                bool ruleHasApp = !string.IsNullOrEmpty(rule.ApplicationName) && rule.ApplicationName != "*";
-
-                bool match = false;
-
-                if (eventHasService)
+                if (!rule.Profiles.Equals(
+                        "All",
+                        StringComparison.OrdinalIgnoreCase))
                 {
-                    if (ruleHasService && serviceNamesSet!.Contains(rule.ServiceName))
+                    activeProfiles ??=
+                        FirewallRuleService.GetCurrentProfileTypes();
+
+                    if (!CoversProfiles(
+                            rule.Profiles,
+                            activeProfiles.Value))
                     {
-                        match = !ruleHasApp || (eventHasApp && string.Equals(rule.ApplicationName, normalizedAppPath, StringComparison.OrdinalIgnoreCase));
+                        Debug.WriteLine(
+                            $"[CheckMfwRuleStatus] Rule '{rule.Name}' " +
+                            $"profiles '{rule.Profiles}' do not cover " +
+                            $"active profiles {activeProfiles.Value}.");
+
+                        continue;
                     }
                 }
-                else if (!ruleHasService && ruleHasApp && eventHasApp)
+
+                if (rule.Status.Equals(
+                        "Block",
+                        StringComparison.OrdinalIgnoreCase))
                 {
-                    match = string.Equals(rule.ApplicationName, normalizedAppPath, StringComparison.OrdinalIgnoreCase);
+                    Debug.WriteLine(
+                        $"[CheckMfwRuleStatus] Matching block rule " +
+                        $"'{rule.Name}' covers {pending.AppPath}.");
+
+                    return firewallRulestatus.MfwBlock;
                 }
 
-                if (match)
+                if (rule.Status.Equals(
+                        "Allow",
+                        StringComparison.OrdinalIgnoreCase))
                 {
-                    if (rule.Status == "Allow")
-                    {
-                        foundAllow = true;
-                    }
-                    else if (rule.Status == "Block")
-                    {
-                        foundBlock = true;
-                    }
+                    foundAllow = true;
 
-                    if (foundBlock)
-                    {
-                        break;
-                    }
+                    Debug.WriteLine(
+                        $"[CheckMfwRuleStatus] Matching allow rule " +
+                        $"'{rule.Name}' covers {pending.AppPath}.");
                 }
-            }
-
-            if (foundBlock)
-            {
-                return firewallRulestatus.MfwBlock;
             }
 
             if (foundAllow)
@@ -499,8 +550,405 @@ namespace MinimalFirewall
                 return firewallRulestatus.MfwAllow;
             }
 
+            Debug.WriteLine(
+                $"[CheckMfwRuleStatus] No proven match for " +
+                $"{pending.AppPath}; notification remains eligible.");
+
             return firewallRulestatus.None;
         }
+
+        private static HashSet<string>? GetEventServices(
+    string? serviceNames)
+        {
+            if (string.IsNullOrWhiteSpace(serviceNames) ||
+                serviceNames.Equals(
+                    "Unknown Service",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            HashSet<string> services = serviceNames
+                .Split(
+                    _separators,
+                    StringSplitOptions.RemoveEmptyEntries |
+                    StringSplitOptions.TrimEntries)
+                .Where(service =>
+                    !service.Equals(
+                        "Unknown Service",
+                        StringComparison.OrdinalIgnoreCase))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            return services.Count == 0 ? null : services;
+        }
+
+        private static bool RuleTargetMatches(
+            AdvancedRuleViewModel rule,
+            string eventApp,
+            HashSet<string>? eventServices)
+        {
+            bool ruleHasApp =
+                !string.IsNullOrWhiteSpace(rule.ApplicationName) &&
+                rule.ApplicationName != "*";
+
+            bool ruleHasService =
+                !string.IsNullOrWhiteSpace(rule.ServiceName) &&
+                rule.ServiceName != "*";
+
+            if (!ruleHasApp && !ruleHasService)
+            {
+                return false;
+            }
+
+            if (ruleHasApp &&
+                (string.IsNullOrEmpty(eventApp) ||
+                 !string.Equals(
+                     rule.ApplicationName,
+                     eventApp,
+                     StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            if (ruleHasService &&
+                (eventServices == null ||
+                 !eventServices.Contains(rule.ServiceName)))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool ProtocolMatches(
+            int ruleProtocol,
+            int eventProtocol)
+        {
+            return ruleProtocol == 256 ||
+                   ruleProtocol == eventProtocol;
+        }
+
+        private static bool RuleRestrictionsCoverEvent(
+            AdvancedRuleViewModel rule,
+            PendingConnectionViewModel pending,
+            int eventProtocol)
+        {
+            if (eventProtocol is 6 or 17)
+            {
+                if (!Covers(
+                        rule.LocalPorts,
+                        pending.LocalPort,
+                        PortMatches) ||
+                    !Covers(
+                        rule.RemotePorts,
+                        pending.RemotePort,
+                        PortMatches))
+                {
+                    return false;
+                }
+            }
+
+            bool allowLocalSubnet =
+                  IsMfwRule(rule);
+
+            return
+                Covers(
+                    rule.LocalAddresses,
+                    pending.LocalAddress,
+                    (ruleValue, eventValue) =>
+                        AddressMatches(
+                            ruleValue,
+                            eventValue,
+                            allowLocalSubnet)) &&
+                Covers(
+                    rule.RemoteAddresses,
+                    pending.RemoteAddress,
+                    (ruleValue, eventValue) =>
+                        AddressMatches(
+                            ruleValue,
+                            eventValue,
+                            allowLocalSubnet));
+        }
+
+        private static bool RuleCanBeProvenFrom5157(
+            AdvancedRuleViewModel rule,
+            int eventProtocol)
+        {
+            if (!string.IsNullOrWhiteSpace(rule.InterfaceTypes) &&
+                !rule.InterfaceTypes.Equals(
+                    "All",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                Debug.WriteLine(
+                    $"[CheckMfwRuleStatus] Rule '{rule.Name}' has " +
+                    $"interface restriction '{rule.InterfaceTypes}', " +
+                    "which Event 5157 does not prove.");
+
+                return false;
+            }
+
+            if (eventProtocol is 1 or 58 &&
+                !IsAny(rule.IcmpTypesAndCodes))
+            {
+                Debug.WriteLine(
+                    $"[CheckMfwRuleStatus] Rule '{rule.Name}' has " +
+                    $"ICMP restrictions '{rule.IcmpTypesAndCodes}', " +
+                    "which this Event 5157 context does not prove.");
+
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsAny(string? value)
+        {
+            return string.IsNullOrWhiteSpace(value) ||
+                   value.Trim() == "*";
+        }
+
+        private static bool Covers(
+            string? ruleValues,
+            string? eventValue,
+            Func<string, string, bool> matches)
+        {
+            if (IsAny(ruleValues))
+            {
+                return true;
+            }
+
+            if (IsAny(eventValue))
+            {
+                return false;
+            }
+
+            return ruleValues!
+                .Split(
+                    _separators,
+                    StringSplitOptions.RemoveEmptyEntries |
+                    StringSplitOptions.TrimEntries)
+                .Any(ruleValue =>
+                    matches(ruleValue, eventValue!.Trim()));
+        }
+        private static bool PortMatches(
+            string rulePort,
+            string eventPort)
+        {
+            if (!ushort.TryParse(
+                    eventPort.Trim(),
+                    out ushort eventPortNumber) ||
+                !PortRange.TryParse(
+                    rulePort.Trim(),
+                    out PortRange? range))
+            {
+                return false;
+            }
+
+            return eventPortNumber >= range.Begin &&
+                   eventPortNumber <= range.End;
+        }
+
+        internal static bool CoversProfiles(
+            string? ruleProfiles,
+            int activeProfiles)
+        {
+            const int knownProfiles =
+                (int)NET_FW_PROFILE_TYPE2_
+                    .NET_FW_PROFILE2_DOMAIN |
+                (int)NET_FW_PROFILE_TYPE2_
+                    .NET_FW_PROFILE2_PRIVATE |
+                (int)NET_FW_PROFILE_TYPE2_
+                    .NET_FW_PROFILE2_PUBLIC;
+
+            int activeMask = activeProfiles & knownProfiles;
+
+            if (activeMask == 0)
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(ruleProfiles))
+            {
+                return false;
+            }
+
+            if (ruleProfiles.Trim().Equals(
+                    "All",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            int ruleMask = 0;
+
+            foreach (string profile in ruleProfiles.Split(
+                         ',',
+                         StringSplitOptions.RemoveEmptyEntries |
+                         StringSplitOptions.TrimEntries))
+            {
+                ruleMask |= profile.ToUpperInvariant() switch
+                {
+                    "DOMAIN" =>
+                        (int)NET_FW_PROFILE_TYPE2_
+                            .NET_FW_PROFILE2_DOMAIN,
+
+                    "PRIVATE" =>
+                        (int)NET_FW_PROFILE_TYPE2_
+                            .NET_FW_PROFILE2_PRIVATE,
+
+                    "PUBLIC" =>
+                        (int)NET_FW_PROFILE_TYPE2_
+                            .NET_FW_PROFILE2_PUBLIC,
+
+                    _ => 0
+                };
+            }
+
+            return ruleMask != 0 &&
+                   (ruleMask & activeMask) == activeMask;
+        }
+
+        private static bool AddressMatches(
+            string ruleAddress,
+            string eventAddress,
+            bool allowLocalSubnet)
+        {
+            if (!IPAddress.TryParse(
+                    eventAddress.Trim(),
+                    out IPAddress? eventIp))
+            {
+                return false;
+            }
+
+            eventIp = RemoveScopeId(eventIp);
+
+            if (ruleAddress.Equals(
+                    "LocalSubnet",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return allowLocalSubnet &&
+                       IsOnLocalSubnet(eventIp);
+            }
+
+            return IPAddressRange.TryParse(
+                       ruleAddress.Trim(),
+                       out IPAddressRange? range) &&
+                   range.Contains(eventIp);
+        }
+        private static IPAddress RemoveScopeId(IPAddress address)
+        {
+            return address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                   address.ScopeId != 0
+                ? new IPAddress(address.GetAddressBytes())
+                : address;
+        }
+
+        private static bool IsOnLocalSubnet(IPAddress address)
+        {
+            if (IPAddress.IsLoopback(address))
+            {
+                return true;
+            }
+
+            foreach (NetworkInterface adapter in
+                     NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+
+                foreach (UnicastIPAddressInformation unicast in
+                         adapter.GetIPProperties().UnicastAddresses)
+                {
+                    IPAddress localAddress =
+                        RemoveScopeId(unicast.Address);
+
+                    if (localAddress.AddressFamily != address.AddressFamily)
+                    {
+                        continue;
+                    }
+
+                    int prefixLength = unicast.PrefixLength;
+                    int maximumPrefixLength =
+                        address.AddressFamily == AddressFamily.InterNetwork
+                            ? 32
+                            : 128;
+
+                    if (prefixLength is < 0 ||
+                        prefixLength > maximumPrefixLength)
+                    {
+                        continue;
+                    }
+
+                    if (PrefixMatches(
+                            localAddress,
+                            address,
+                            prefixLength))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsMfwRule(
+            AdvancedRuleViewModel rule)
+        {
+            return
+                rule.Grouping.EndsWith(
+                    MFWConstants.firewallRulesuffix,
+                    StringComparison.OrdinalIgnoreCase) ||
+                rule.Grouping.Equals(
+                    MFWConstants.MainRuleGroup,
+                    StringComparison.OrdinalIgnoreCase) ||
+                rule.Grouping.Equals(
+                    MFWConstants.WildcardRuleGroup,
+                    StringComparison.OrdinalIgnoreCase) ||
+                rule.Grouping.Equals(
+                    "Minimal Firewall",
+                    StringComparison.OrdinalIgnoreCase) ||
+                rule.Grouping.Equals(
+                    "Minimal Firewall (Wildcard)",
+                    StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool PrefixMatches(
+            IPAddress first,
+            IPAddress second,
+            int prefixLength)
+        {
+            byte[] firstBytes = first.GetAddressBytes();
+            byte[] secondBytes = second.GetAddressBytes();
+
+            if (firstBytes.Length != secondBytes.Length)
+            {
+                return false;
+            }
+
+            int wholeBytes = prefixLength / 8;
+            int remainingBits = prefixLength % 8;
+
+            for (int i = 0; i < wholeBytes; i++)
+            {
+                if (firstBytes[i] != secondBytes[i])
+                {
+                    return false;
+                }
+            }
+
+            if (remainingBits == 0)
+            {
+                return true;
+            }
+
+            int mask = 0xFF << (8 - remainingBits);
+            return (firstBytes[wholeBytes] & mask) ==
+                   (secondBytes[wholeBytes] & mask);
+        }
+
 
         public void ClearCaches()
         {
