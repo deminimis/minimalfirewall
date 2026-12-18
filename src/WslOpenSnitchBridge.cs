@@ -349,6 +349,7 @@ reader()
             "Allow" => ("allow", "always"),
             "Block" => ("deny", "always"),
             "TemporaryAllow" => ("allow", duration > TimeSpan.Zero ? $"{(long)duration.TotalSeconds}s" : "until restart"),
+            "AllowOnce" => ("allow", "once"),
             _ => ("deny", "once"),
         };
 

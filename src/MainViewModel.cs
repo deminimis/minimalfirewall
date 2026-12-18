@@ -475,13 +475,23 @@ namespace MinimalFirewall
             {
                 _eventListenerService.Stop();
 
+                // Also close open and queued popups; opensnitchd still waits for an answer to its questions.
+                void dismissPending()
+                {
+                    foreach (var pending in PendingConnections.ToList())
+                    {
+                        AnswerWslWithoutLockdown(pending, lockedDown: false);
+                        PendingConnections.Remove(pending);
+                        DashboardActionProcessed?.Invoke(pending, true);
+                    }
+                }
                 if (_uiContext != null)
                 {
-                    _uiContext.Post(_ => PendingConnections.Clear(), null);
+                    _uiContext.Post(_ => dismissPending(), null);
                 }
                 else
                 {
-                    PendingConnections.Clear();
+                    dismissPending();
                 }
             }
 
@@ -844,7 +854,20 @@ namespace MinimalFirewall
             }
         }
 
-        public void AddWslPendingConnection(PendingConnectionViewModel pending) => OnPendingConnectionDetected(pending);
+        public void AddWslPendingConnection(PendingConnectionViewModel pending)
+        {
+            if (AnswerWslWithoutLockdown(pending, IsLockedDown)) return;
+            OnPendingConnectionDetected(pending);
+        }
+
+        // Without Lockdown everything without a block rule may connect, so opensnitchd gets an answer and the
+        // user no question. "Once" saves no rule: the program is asked about again when Lockdown is back on.
+        public static bool AnswerWslWithoutLockdown(PendingConnectionViewModel pending, bool lockedDown)
+        {
+            if (lockedDown || pending.WslReply == null) return false;
+            pending.WslReply("AllowOnce", default);
+            return true;
+        }
 
         private void OnPendingConnectionDetected(PendingConnectionViewModel pending)
         {
@@ -877,6 +900,7 @@ namespace MinimalFirewall
 
                 if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
                 {
+                    pending.WslReply?.Invoke("Ignore", default);
                     _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                     return;
                 }

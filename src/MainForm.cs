@@ -844,6 +844,7 @@ namespace MinimalFirewall
                 {
                     if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
                     {
+                        pending.WslReply?.Invoke("Ignore", default);
                         _mainViewModel.PendingConnections.Remove(pending);
                         _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                         continue;
