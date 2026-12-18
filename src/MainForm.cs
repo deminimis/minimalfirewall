@@ -42,9 +42,11 @@ namespace MinimalFirewall
         private MainViewModel _mainViewModel = null!;
         private readonly Queue<PendingConnectionViewModel> _popupQueue = [];
         private volatile bool _isPopupVisible = false;
+        private PendingConnectionViewModel? _wildcardPopupConnection;
         private readonly System.Threading.Lock _popupLock = new();
 
         private readonly Queue<FirewallRuleChange> _rulePopupQueue = new();
+        private readonly Dictionary<string, DateTime> _ignoredRulePopups = new(StringComparer.OrdinalIgnoreCase);
         private volatile bool _isRulePopupVisible = false;
         private System.Threading.Timer? _autoRefreshTimer;
         private readonly Dictionary<string, System.Threading.Timer> _tabUnloadTimers = [];
@@ -52,6 +54,7 @@ namespace MinimalFirewall
         private Image? _unlockedWhiteIcon;
         private Image? _refreshWhiteIcon;
         private ToolStripMenuItem? lockdownTrayMenuItem;
+        private ToolStripMenuItem? blockAllTrayMenuItem;
         private ToolStripMenuItem? allowAllOutboundTrayMenuItem;
         private Icon? _defaultTrayIcon;
         private Icon? _unlockedTrayIcon;
@@ -59,7 +62,7 @@ namespace MinimalFirewall
         private bool _isRefreshingData = false;
         private bool _isSentryServiceStarted = false;
         private readonly bool _startMinimized;
-        private bool _lockdownExitConfirmed;
+       
         private StatusForm? _auditStatusForm = null;
         private CancellationTokenSource? _scanCts = null;
         private System.Windows.Forms.Timer? _trayBlinkTimer;
@@ -67,6 +70,7 @@ namespace MinimalFirewall
         private bool _trayBlinkState = false;
         private const int BaseMainTabItemWidth = 44;
         private const int BaseMainTabItemHeight = 172;
+        private volatile bool _isWindowsShuttingDown;
         #endregion
 
         #region Native Methods
@@ -119,6 +123,8 @@ namespace MinimalFirewall
             rulesControl1.DataRefreshRequested += async () => await ForceDataRefreshAsync(false, false);
             Microsoft.Win32.SystemEvents.UserPreferenceChanged += SystemEvents_UserPreferenceChanged;
             SetupTrayIcon();
+            // The tray item and tooltip only exist now; reflect a Block All left on by a previous session.
+            UpdateBlockAllTrayState();
 
             lockdownButton.BringToFront();
             rescanButton.BringToFront();
@@ -167,7 +173,8 @@ namespace MinimalFirewall
             auditControl1.Initialize(_mainViewModel, _firewallSentryService, _appSettings);
             groupsControl1.Initialize(
                 _groupManager,
-                _backgroundTaskService);
+                _backgroundTaskService,
+                _appSettings);
             liveConnectionsControl1.Initialize(_mainViewModel.TrafficMonitorViewModel, _appSettings, _iconService, _backgroundTaskService, _actionsService);
 
             settingsControl1.Initialize(_appSettings, _startupService, _whitelistService, _actionsService, _activityLogger, _mainViewModel, appImageList, "Version " + Assembly.GetExecutingAssembly().GetName()?.Version?.ToString(3));
@@ -652,6 +659,17 @@ namespace MinimalFirewall
                 SafeInvoke(DismissAllPopups);
             }
 
+            if (e.PropertyName == nameof(AppSettings.KeepNotificationsOnTop))
+            {
+                SafeInvoke(() =>
+                {
+                    foreach (var notifier in Application.OpenForms.OfType<NotifierForm>())
+                    {
+                        notifier.TopMost = _appSettings.KeepNotificationsOnTop;
+                    }
+                });
+            }
+
             if (e.PropertyName == nameof(AppSettings.DnsRefreshIntervalMinutes))
             {
                 _mainViewModel?.UpdateDnsTimerInterval();
@@ -662,24 +680,36 @@ namespace MinimalFirewall
         {
             SafeInvoke(() =>
             {
-                bool alreadyInPopupQueue = _popupQueue.Any(p =>
-                    string.Equals(p.AppPath, pending?.AppPath, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(p.Direction, pending?.Direction, StringComparison.OrdinalIgnoreCase));
-
-                if (alreadyInPopupQueue)
+                if (!_appSettings.IsPopupsEnabled)
                 {
-                    _activityLogger.LogDebug($"Ignoring duplicate pending connection for {pending?.AppPath} (in popup queue)");
                     return;
                 }
 
-                if (_appSettings.IsPopupsEnabled)
+                lock (_popupLock)
                 {
-                    lock (_popupLock)
+                    bool alreadyQueued = _popupQueue.Any(p =>
+                        string.Equals(
+                            p.AppPath,
+                            pending.AppPath,
+                            StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(
+                            p.Direction,
+                            pending.Direction,
+                            StringComparison.OrdinalIgnoreCase));
+
+                    if (alreadyQueued)
                     {
-                        _popupQueue.Enqueue(pending!);
+                        _activityLogger.LogDebug(
+                            $"Ignoring duplicate pending connection for " +
+                            $"{pending.AppPath} (in popup queue).");
+
+                        return;
                     }
-                    BeginInvoke(new Action(ProcessNextPopup));
+
+                    _popupQueue.Enqueue(pending);
                 }
+
+                BeginInvoke(new Action(ProcessNextPopup));
             });
         }
 
@@ -709,21 +739,31 @@ namespace MinimalFirewall
                     return;
                 }
 
-                if (_isRulePopupVisible || _rulePopupQueue.Count == 0)
+                if (_isRulePopupVisible)
                 {
                     return;
                 }
 
-                _isRulePopupVisible = true;
+                while (_rulePopupQueue.TryDequeue(out var rule))
+                {
+                    if (_ignoredRulePopups.TryGetValue(RulePopupKey(rule), out DateTime deadline) &&
+                        deadline > DateTime.UtcNow)
+                    {
+                        continue;
+                    }
 
-                var rule = _rulePopupQueue.Dequeue();
-                bool isDark = IsDarkModeEnabled;
-                var notifier = new NotifierForm(rule, isDark);
-                notifier.FormClosed += RuleNotifier_FormClosed;
-                notifier.TopMost = true;
-                notifier.Show();
+                    _isRulePopupVisible = true;
+                    var notifier = new NotifierForm(rule, IsDarkModeEnabled);
+                    notifier.FormClosed += RuleNotifier_FormClosed;
+                    notifier.TopMost = _appSettings.KeepNotificationsOnTop;
+                    notifier.Show();
+                    break;
+                }
             }
         }
+
+        private static string RulePopupKey(FirewallRuleChange rule) =>
+            $"{rule.ApplicationName}\0{rule.Name}";
 
         private void RuleNotifier_FormClosed(object? sender, FormClosedEventArgs e)
         {
@@ -756,7 +796,18 @@ namespace MinimalFirewall
                         // User chose to Block: Disable for history and prevent app from recreating. 
                         _mainViewModel.DisableForeignRule(rule);
                     }
-                    // Ignore leaves in audit tab. 
+                    else if (result == NotifierForm.NotifierResult.Ignore && notifier.TemporaryDuration > TimeSpan.Zero)
+                    {
+                        DateTime now = DateTime.UtcNow;
+                        foreach (var expired in _ignoredRulePopups.Where(entry => entry.Value <= now).ToList())
+                        {
+                            _ignoredRulePopups.Remove(expired.Key);
+                        }
+
+                        _ignoredRulePopups[RulePopupKey(rule)] = notifier.TemporaryDuration == TimeSpan.MaxValue
+                            ? DateTime.MaxValue
+                            : now.Add(notifier.TemporaryDuration);
+                    }
                 }
 
                 lock (_popupLock)
@@ -789,19 +840,28 @@ namespace MinimalFirewall
                     return;
                 }
 
-                if (_isPopupVisible || _popupQueue.Count == 0)
+                if (_isPopupVisible)
                 {
                     return;
                 }
 
-                _isPopupVisible = true;
-                var pending = _popupQueue.Dequeue();
+                while (_popupQueue.TryDequeue(out var pending))
+                {
+                    if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
+                    {
+                        _mainViewModel.PendingConnections.Remove(pending);
+                        _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                        continue;
+                    }
 
-                bool isDark = IsDarkModeEnabled;
-                var notifier = new NotifierForm(pending, isDark);
-                notifier.FormClosed += Notifier_FormClosed;
-                notifier.TopMost = true;
-                notifier.Show();
+                    _isPopupVisible = true;
+                    var notifier = new NotifierForm(pending, IsDarkModeEnabled);
+                    notifier.SearchEngine = _appSettings.SearchEngine;
+                    notifier.FormClosed += Notifier_FormClosed;
+                    notifier.TopMost = _appSettings.KeepNotificationsOnTop;
+                    notifier.Show();
+                    break;
+                }
             }
         }
 
@@ -832,50 +892,28 @@ namespace MinimalFirewall
                 _mainViewModel.PendingConnections.Remove(pending);
                 if (result == NotifierForm.NotifierResult.CreateWildcard)
                 {
-                    BeginInvoke(new Action(() =>
-                    {
-                        using var wildcardDialog = new WildcardCreatorForm(_wildcardRuleService, pending.AppPath, _appSettings);
-                        if (wildcardDialog.ShowDialog(this) == DialogResult.OK)
-                        {
-                            var newRule = wildcardDialog.NewRule;
-                            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, newRule));
-
-                            string decision = newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow";
-                            var allowPayload = new ProcessPendingConnectionPayload
-                            {
-                                PendingConnection = pending,
-                                Decision = decision,
-                                Duration = default,
-                                TrustPublisher = false
-                            };
-                            _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, allowPayload));
-                        }
-
-                        lock (_popupLock)
-                        {
-                            _isPopupVisible = false;
-                        }
-                        BeginInvoke(new Action(ProcessNextPopup));
-                    }));
+                    _wildcardPopupConnection = pending;
+                    BeginInvoke(new Action(async () => await ProcessWildcardPopupAsync(pending)));
+                    return;
                 }
-                else
+
+                if (result == NotifierForm.NotifierResult.Ignore && notifier.TemporaryDuration > TimeSpan.Zero)
+                {
+                    // Publish the snooze before the next queued popup can be shown.
+                    _actionsService.ProcessPendingConnection(pending, "Ignore", notifier.TemporaryDuration);
+                }
+                else if (result != NotifierForm.NotifierResult.Dismiss)
                 {
                     var payload = new ProcessPendingConnectionPayload
                     {
                         PendingConnection = pending,
                         Decision = result.ToString(),
-                        Duration = (result is NotifierForm.NotifierResult.TemporaryAllow or NotifierForm.NotifierResult.Ignore) ?
-                                   notifier.TemporaryDuration : default,
+                        Duration = result == NotifierForm.NotifierResult.TemporaryAllow ? notifier.TemporaryDuration : default,
                         TrustPublisher = notifier.TrustPublisher
                     };
                     _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload));
-
-                    lock (_popupLock)
-                    {
-                        _isPopupVisible = false;
-                    }
-                    BeginInvoke(new Action(ProcessNextPopup));
                 }
+                ContinuePopupQueue();
             }
             catch (Exception ex)
             {
@@ -890,7 +928,80 @@ namespace MinimalFirewall
             }
         }
 
-        private void OnDashboardActionProcessed(PendingConnectionViewModel processedConnection)
+        private async Task ProcessWildcardPopupAsync(PendingConnectionViewModel pending)
+        {
+            if (IsDisposed || Disposing)
+            {
+                return;
+            }
+
+            if (_wildcardPopupConnection != pending)
+            {
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                return;
+            }
+
+            try
+            {
+                using var wildcardDialog = new WildcardCreatorForm(_wildcardRuleService, pending.AppPath, _appSettings);
+                if (wildcardDialog.ShowDialog(this) != DialogResult.OK)
+                {
+                    _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                    return;
+                }
+
+                var newRule = wildcardDialog.NewRule;
+                if (newRule.IsIgnore)
+                {
+                    if (!await _mainViewModel.CreateWildcardRuleAsync(pending, newRule))
+                    {
+                        _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                        if (!IsDisposed && !Disposing)
+                        {
+                            MessageBox.Show(this, "Could not save the wildcard Ignore rule.", "Wildcard rule not applied",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
+                    return;
+                }
+
+                _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, newRule));
+                string decision = newRule.Action.StartsWith("Block", StringComparison.OrdinalIgnoreCase) ? "Block" : "Allow";
+                var payload = new ProcessPendingConnectionPayload
+                {
+                    PendingConnection = pending,
+                    Decision = decision
+                };
+                _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload));
+            }
+            catch (Exception ex)
+            {
+                _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                _activityLogger.LogException("ProcessWildcardPopupAsync", ex);
+            }
+            finally
+            {
+                if (_wildcardPopupConnection == pending)
+                {
+                    _wildcardPopupConnection = null;
+                    if (!IsDisposed && !Disposing)
+                    {
+                        ContinuePopupQueue();
+                    }
+                }
+            }
+        }
+
+        private void ContinuePopupQueue()
+        {
+            lock (_popupLock)
+            {
+                _isPopupVisible = false;
+            }
+            BeginInvoke(new Action(ProcessNextPopup));
+        }
+
+        private void OnDashboardActionProcessed(PendingConnectionViewModel processedConnection, bool dismissOnly)
         {
             SafeInvoke(() =>
             {
@@ -911,7 +1022,7 @@ namespace MinimalFirewall
 
                     if (_isPopupVisible)
                     {
-                        var activeNotifier = Application.OpenForms.OfType<NotifierForm>().FirstOrDefault();
+                        var activeNotifier = Application.OpenForms.OfType<NotifierForm>().FirstOrDefault(n => n.PendingConnection != null);
                         if (activeNotifier != null)
                         {
                             var pendingInPopup = activeNotifier.PendingConnection;
@@ -926,7 +1037,7 @@ namespace MinimalFirewall
 
                 if (notifierToClose != null)
                 {
-                    notifierToClose.Result = NotifierForm.NotifierResult.Ignore;
+                    notifierToClose.Result = dismissOnly ? NotifierForm.NotifierResult.Dismiss : NotifierForm.NotifierResult.Ignore;
                     notifierToClose.Close();
                 }
             });
@@ -948,6 +1059,8 @@ namespace MinimalFirewall
 
             var contextMenu = new ContextMenuStrip();
             contextMenu.Items.Add(lockdownTrayMenuItem);
+            blockAllTrayMenuItem = new ToolStripMenuItem("Block All Traffic", null, BlockAllTrayMenuItem_Click);
+            contextMenu.Items.Add(blockAllTrayMenuItem);
             contextMenu.Items.Add(allowAllOutboundTrayMenuItem);
             contextMenu.Items.Add(new ToolStripSeparator());
             contextMenu.Items.Add(
@@ -1020,6 +1133,22 @@ namespace MinimalFirewall
                       "explicit block rules in effect."
                     : "Lockdown is already disabled.";
             }
+
+            UpdateBlockAllTrayState();
+        }
+
+        private void BlockAllTrayMenuItem_Click(object? sender, EventArgs e)
+        {
+            _actionsService.SetBlockAllTraffic(!_actionsService.IsBlockAllTrafficEnabled());
+            UpdateBlockAllTrayState();
+        }
+
+        // Reads the live rule state so the tray stays correct after a restart or an external change.
+        private void UpdateBlockAllTrayState()
+        {
+            bool active = _actionsService.IsBlockAllTrafficEnabled();
+            blockAllTrayMenuItem?.Checked = active;
+            notifyIcon?.Text = active ? "Minimal Firewall - All traffic blocked" : "Minimal Firewall";
         }
 
         private void SetupAutoRefreshTimer()
@@ -1116,84 +1245,56 @@ namespace MinimalFirewall
 
         private void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
         {
+            // Never interrupt or delay a Windows shutdown
+            if (e.CloseReason == CloseReason.WindowsShutDown)
+            {
+                _isWindowsShuttingDown = true;
+                e.Cancel = false;
+                return;
+            }
+
             bool isNormal = WindowState == FormWindowState.Normal;
             _appSettings.WindowLocation = isNormal ? Location : RestoreBounds.Location;
             _appSettings.WindowSize = isNormal ? Size : RestoreBounds.Size;
-            _appSettings.WindowState = WindowState == FormWindowState.Maximized ? (int)FormWindowState.Maximized : (int)FormWindowState.Normal;
+            _appSettings.WindowState = WindowState == FormWindowState.Maximized
+                ? (int)FormWindowState.Maximized
+                : (int)FormWindowState.Normal;
 
             settingsControl1.SaveSettingsFromUI();
-            bool isExiting = !(_appSettings.CloseToTray && e.CloseReason == CloseReason.UserClosing);
 
-            if (!isExiting)
+            if (_appSettings.CloseToTray &&
+                e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
                 Hide();
                 notifyIcon?.Visible = true;
                 _ = PrepareForTrayAsync();
+                return;
             }
-            else
-            {
-                if (!ConfirmExitWithLockdown(e.CloseReason))
-                {
-                    e.Cancel = true;
-                    return;
-                }
-                _autoRefreshTimer?.Dispose();
-                _autoRefreshTimer = null;
 
-                _scanCts?.Cancel();
-                foreach (var timer in _tabUnloadTimers.Values)
-                {
-                    timer.Dispose();
-                }
-                _tabUnloadTimers.Clear();
-                _mainViewModel.PendingConnections.CollectionChanged -= PendingConnections_CollectionChanged;
-                _mainViewModel.PopupRequired -= OnPopupRequired;
-                _mainViewModel.RulePopupRequired -= OnRulePopupRequired;
-                _mainViewModel.DashboardActionProcessed -=
-                    OnDashboardActionProcessed;
-                _mainViewModel.SystemChangesUpdated -=
-                    OnSystemChangesUpdated;
-                _backgroundTaskService.QueueCountChanged -= OnQueueCountChanged;
-                _backgroundTaskService.WildcardRulesChanged -= OnWildcardRulesChanged;
-                Application.Exit();
+            _autoRefreshTimer?.Dispose();
+            _autoRefreshTimer = null;
+            _scanCts?.Cancel();
+
+            foreach (var timer in _tabUnloadTimers.Values)
+            {
+                timer.Dispose();
             }
+
+            _tabUnloadTimers.Clear();
+
+            _mainViewModel.PendingConnections.CollectionChanged -= PendingConnections_CollectionChanged;
+            _mainViewModel.PopupRequired -= OnPopupRequired;
+            _mainViewModel.RulePopupRequired -= OnRulePopupRequired;
+            _mainViewModel.DashboardActionProcessed -= OnDashboardActionProcessed;
+            _mainViewModel.SystemChangesUpdated -= OnSystemChangesUpdated;
+            _backgroundTaskService.QueueCountChanged -= OnQueueCountChanged;
+            _backgroundTaskService.WildcardRulesChanged -= OnWildcardRulesChanged;
+
+            Application.Exit();
         }
 
-        // Lockdown sets Windows' default outbound action to Block, which persists after exit.
-        // Without the app no prompt appears, so unknown apps lose network access silently.
-        private bool ConfirmExitWithLockdown(CloseReason reason)
-        {
-            if (_lockdownExitConfirmed ||
-                (reason != CloseReason.UserClosing && reason != CloseReason.ApplicationExitCall) ||
-                !MainViewModel.IsLockedDown)
-            {
-                return true;
-            }
-
-            var result = Messenger.MessageBox(
-                "Lockdown Mode is still active.\n\n" +
-                "After exit, Windows keeps blocking outbound connections for apps without an allow rule, " +
-                "and no prompt will appear.\n\n" +
-                "Yes: disable Lockdown and exit.\nNo: keep Lockdown and exit.\nCancel: keep Minimal Firewall running.",
-                "Exit Minimal Firewall",
-                MessageBoxButtons.YesNoCancel,
-                MessageBoxIcon.Warning);
-
-            if (result == DialogResult.Cancel)
-            {
-                return false;
-            }
-
-            if (result == DialogResult.Yes &&
-                !_mainViewModel.ToggleLockdownMode())
-            {
-                return false;
-            }
-
-            _lockdownExitConfirmed = true;
-            return true;
-        }
+        
 
         private async void OnTrafficMonitorSettingChanged()
         {
@@ -1213,6 +1314,14 @@ namespace MinimalFirewall
             _autoRefreshTimer = null;
 
             _mainViewModel.ClearRulesData();
+
+            foreach (var pending in _mainViewModel.PendingConnections.ToList())
+            {
+                _eventListenerService.ClearPendingNotification(
+                    pending.AppPath,
+                    pending.Direction);
+            }
+
             _mainViewModel.PendingConnections.Clear();
             _mainViewModel.SystemChanges.Clear();
             auditControl1.ApplySearchFilter();
@@ -1554,7 +1663,7 @@ namespace MinimalFirewall
         // Called from thread-pool timers: the form may be closing or already disposed.
         private void BeginInvokeIfAlive(Action action)
         {
-            if (Disposing || IsDisposed || !IsHandleCreated)
+            if (_isWindowsShuttingDown || Disposing || IsDisposed || !IsHandleCreated)
             {
                 return;
             }
@@ -1563,7 +1672,7 @@ namespace MinimalFirewall
             {
                 BeginInvoke(new Action(() =>
                 {
-                    if (Disposing || IsDisposed || !IsHandleCreated)
+                    if (_isWindowsShuttingDown || Disposing || IsDisposed || !IsHandleCreated)
                     {
                         return;
                     }
@@ -1641,6 +1750,7 @@ namespace MinimalFirewall
                 _popupQueue.Clear();
                 _rulePopupQueue.Clear();
 
+                _wildcardPopupConnection = null;
                 _isPopupVisible = false;
                 _isRulePopupVisible = false;
             }

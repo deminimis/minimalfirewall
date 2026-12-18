@@ -5,6 +5,7 @@ using System.Xml;
 using System.Collections.Concurrent;
 using MinimalFirewall.TypedObjects;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Threading.Tasks;
@@ -19,15 +20,17 @@ namespace MinimalFirewall
         private const string SecurityLogName = "Security";
         private const string WfpAuditSubcategoryGuid = "{0CCE9226-69AE-11D9-BED3-505054503030}";
 
-        // WFP Raw Direction Codes (Culture Invariant)
-        // 0 is always Inbound, 1 is always Outbound, regardless of Windows Language.
-        private const int FwpDirectionInbound = 0;
-        private const int FwpDirectionOutbound = 1;
+        // WFP_DIRECTION values are culture-invariant:
+        // 0 = outbound, 1 = inbound.
+        private const int FwpDirectionOutbound = 0;
+        private const int FwpDirectionInbound = 1;
+
 
         private const string DirectionInboundCode = "%%14592";
         private const string DirectionOutboundCode = "%%14593";
         private const string DirectionInbound = "Incoming";
         private const string DirectionOutbound = "Outgoing";
+        private static readonly IPAddress Ipv6AllNodesMulticast = IPAddress.Parse("ff02::1");
         private readonly FirewallDataService _dataService;
         private readonly WildcardRuleService _wildcardRuleService;
         private readonly Func<bool> _isLockdownEnabled;
@@ -37,6 +40,7 @@ namespace MinimalFirewall
         private readonly Action<string> _logAction;
 
         private readonly ConcurrentDictionary<string, DateTime> _snoozedApps = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, DateTime> _ignoredApps = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, bool> _pendingNotifications = new(StringComparer.OrdinalIgnoreCase);
 
         private EventLogWatcher? _eventWatcher;
@@ -155,36 +159,102 @@ namespace MinimalFirewall
 
             try
             {
+                // Parse official Event 5157 fields.
                 string rawAppPath = GetValueFromXml(xmlContent, "Application");
-                string layerId = GetValueFromXml(xmlContent, "LayerRTID");
-
-                // Direction extraction using LayerId (bypasses OS language localization issues)
-                if (layerId == "48" || layerId == "50")
-                {
-                    direction = DirectionOutbound;
-                }
-                else if (layerId == "44" || layerId == "46")
-                {
-                    direction = DirectionInbound;
-                }
-                else if (rawDirectionCode.HasValue)
-                {
-                    direction = ParseDirectionFromCode(rawDirectionCode.Value);
-                }
-                else
-                {
-                    direction = ParseDirection(GetValueFromXml(xmlContent, "Direction"));
-                }
-
                 string sourceAddress = GetValueFromXml(xmlContent, "SourceAddress");
                 string sourcePort = GetValueFromXml(xmlContent, "SourcePort");
                 string destAddress = GetValueFromXml(xmlContent, "DestAddress");
                 string destPort = GetValueFromXml(xmlContent, "DestPort");
+                string filterRtid = GetValueFromXml(xmlContent, "FilterRTID");
+                string layerRtid = GetValueFromXml(xmlContent, "LayerRTID");
+                string layerId = GetValueFromXml(xmlContent, "LayerId");
 
-                string remoteAddress = direction == DirectionInbound ? sourceAddress : destAddress;
-                string remotePort = direction == DirectionInbound ? sourcePort : destPort;
+                // Older field names are retained as fallbacks.
+                string legacyLocalAddress = GetValueFromXml(xmlContent, "LocalAddress");
+                string legacyLocalPort = GetValueFromXml(xmlContent, "LocalPort");
+                string legacyRemoteAddress = GetValueFromXml(xmlContent, "RemoteAddress");
+                string legacyRemotePort = GetValueFromXml(xmlContent, "RemotePort");
+
+                if (string.IsNullOrEmpty(filterRtid))
+                {
+                    filterRtid = GetValueFromXml(xmlContent, "FilterId");
+                }
+
+                string primaryLayerId = !string.IsNullOrEmpty(layerRtid)
+                    ? layerRtid
+                    : layerId;
+
+                // Prefer the event's explicit Direction field.
+                direction = ParseDirection(
+                    GetValueFromXml(xmlContent, "Direction"));
+
+                // Fall back to the culture-invariant FWP_DIRECTION value.
+                if (direction is not (DirectionInbound or DirectionOutbound) &&
+                    rawDirectionCode.HasValue)
+                {
+                    direction = ParseDirectionFromCode(rawDirectionCode.Value);
+                }
+
+                // Final fallback for events where Direction could not be read.
+                if (direction is not (DirectionInbound or DirectionOutbound))
+                {
+                    direction = primaryLayerId switch
+                    {
+                        "44" or "46" => DirectionInbound,
+                        "48" or "50" => DirectionOutbound,
+                        _ => "Unknown"
+                    };
+                }
+
+                if (direction is not (DirectionInbound or DirectionOutbound))
+                {
+                    _logAction(
+                        $"[EventListener] Suppressed malformed 5157 event: " +
+                        $"direction could not be determined. Layer='{primaryLayerId}', " +
+                        $"rawDirection='{rawDirectionCode?.ToString() ?? "(none)"}'.");
+                    return;
+                }
+
+                // For outbound events, Source is local and Destination is remote.
+                // For inbound events, Source is remote and Destination is local.
+                string localAddress;
+                string localPort;
+                string remoteAddress;
+                string remotePort;
+
+                if (direction == DirectionInbound)
+                {
+                    localAddress = FirstEventValue(
+                        destAddress,
+                        legacyLocalAddress);
+                    localPort = FirstEventValue(
+                        destPort,
+                        legacyLocalPort);
+                    remoteAddress = FirstEventValue(
+                        sourceAddress,
+                        legacyRemoteAddress);
+                    remotePort = FirstEventValue(
+                        sourcePort,
+                        legacyRemotePort);
+                }
+                else
+                {
+                    localAddress = FirstEventValue(
+                        sourceAddress,
+                        legacyLocalAddress);
+                    localPort = FirstEventValue(
+                        sourcePort,
+                        legacyLocalPort);
+                    remoteAddress = FirstEventValue(
+                        destAddress,
+                        legacyRemoteAddress);
+                    remotePort = FirstEventValue(
+                        destPort,
+                        legacyRemotePort);
+                }
+
                 string protocol = GetValueFromXml(xmlContent, "Protocol");
-                string filterId = GetValueFromXml(xmlContent, "FilterRTID");
+                string filterId = filterRtid;
                 string xmlServiceName = GetValueFromXml(xmlContent, "ServiceName");
                 string pidStr = GetValueFromXml(xmlContent, "ProcessID");
 
@@ -196,6 +266,14 @@ namespace MinimalFirewall
 
                 string serviceName = (xmlServiceName == "N/A" || string.IsNullOrEmpty(xmlServiceName)) ?
                                      string.Empty : xmlServiceName;
+
+                // Issue #173: On inbound events the multicast destination is the local address.
+                // These kernel events are still recorded in Windows Security, but need no app decision.
+                if (direction == DirectionInbound && serviceName.Length == 0 &&
+                    IsSystemIcmpv6ToAllNodes(rawAppPath, pidStr, protocol, remoteAddress, localAddress))
+                {
+                    return;
+                }
 
                 if (!string.IsNullOrEmpty(rawAppPath) && rawAppPath.Contains(_currentAssemblyName, StringComparison.OrdinalIgnoreCase))
                 {
@@ -239,9 +317,26 @@ namespace MinimalFirewall
                     return;
                 }
 
-                firewallRulestatus existingRuleStatus = await _dataService.CheckfirewallRulestatusAsync(appPath, serviceName, direction);
+                // Create pending connection context for conservative rule matching
+                var pendingContext = new PendingConnectionViewModel
+                {
+                    ProcessId = pidStr,
+                    AppPath = appPath,
+                    Direction = direction,
+                    ServiceName = serviceName,
+                    Protocol = protocol,
+                    RemotePort = remotePort,
+                    RemoteAddress = remoteAddress,
+                    LocalPort = localPort,
+                    LocalAddress = localAddress,
+                    FilterId = filterId,
+                    LayerId = primaryLayerId
+                };
+
+                firewallRulestatus existingRuleStatus = await _dataService.CheckfirewallRulestatusAsync(pendingContext);
                 if (existingRuleStatus == firewallRulestatus.MfwBlock)
                 {
+                    _logAction($"[EventListener] Suppressed popup: Existing MFW block rule matches for {appPath}");
                     ClearPendingNotification(appPath, direction);
                     return;
                 }
@@ -253,17 +348,33 @@ namespace MinimalFirewall
                         _dataService.InvalidateRuleCache();
                         SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
                     }
+                    _logAction($"[EventListener] Suppressed popup: Existing MFW allow rule matches for {appPath}");
                     ClearPendingNotification(appPath, direction);
                     return;
                 }
 
-                if (CheckWildcardMatch(appPath, serviceName))
+                WildcardRule? wildcard = _wildcardRuleService.Match(appPath);
+                if (wildcard != null)
                 {
+                    if (await TryApplyWildcardMatchAsync(appPath, serviceName, wildcard))
+                    {
+                        SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
+                        _logAction($"[EventListener] Suppressed popup: Wildcard rule matches for {appPath}");
+
+                        ClearPendingNotification(appPath, direction);
+                        return;
+                    }
+
+                    _logAction($"[Wildcard] Could not apply match for {appPath}; showing the blocked connection.");
+                }
+                else if (await CheckAutoAllowTrustedAsync(appPath, direction))
+                {
+                    _logAction($"[EventListener] Suppressed popup: Auto-allowed trusted publisher for {appPath}");
                     ClearPendingNotification(appPath, direction);
                     return;
                 }
 
-                if (await CheckAutoAllowTrustedAsync(appPath, direction))
+                if (ShouldIgnoreNotification(appPath))
                 {
                     ClearPendingNotification(appPath, direction);
                     return;
@@ -283,24 +394,13 @@ namespace MinimalFirewall
                     owner = procDetails.ProcessOwner;
                 }
 
-                var pendingVm = new PendingConnectionViewModel
-                {
-                    ProcessId = pidStr,
-                    CommandLine = commandLine,
-                    ParentProcessId = parentPid,
-                    ParentProcessName = parentName,
-                    ProcessOwner = owner,
-                    AppPath = appPath,
-                    Direction = direction,
-                    ServiceName = serviceName,
-                    Protocol = protocol,
-                    RemotePort = remotePort,
-                    RemoteAddress = remoteAddress,
-                    FilterId = filterId,
-                    LayerId = layerId
-                };
+                pendingContext.CommandLine = commandLine;
+                pendingContext.ParentProcessId = parentPid;
+                pendingContext.ParentProcessName = parentName;
+                pendingContext.ProcessOwner = owner;
 
-                PendingConnectionDetected?.Invoke(pendingVm);
+                _logAction($"[EventListener] Showing popup/dashboard for blocked connection: {appPath} ({direction}) to {remoteAddress}:{remotePort}");
+                PendingConnectionDetected?.Invoke(pendingContext);
             }
             catch (Exception ex)
             {
@@ -312,6 +412,15 @@ namespace MinimalFirewall
             }
         }
 
+        private static string FirstEventValue(
+            string primary,
+            string fallback)
+        {
+            return string.IsNullOrWhiteSpace(primary) ||
+                   primary is "-" or "N/A"
+                ? fallback
+                : primary;
+        }
 
         private string ResolveAppPath(string rawPath)
         {
@@ -343,7 +452,7 @@ namespace MinimalFirewall
             }
 
             // Strucural filtering
-            if (!path.Contains('\\') && !path.Equals("System", StringComparison.OrdinalIgnoreCase))
+            if (!path.Contains('\\') && !PathResolver.IsSystemApplication(path))
             {
                 return false;
             }
@@ -380,18 +489,26 @@ namespace MinimalFirewall
             return serviceName.Equals("Ssdpsrv", StringComparison.OrdinalIgnoreCase);
         }
 
-        private bool CheckWildcardMatch(string appPath, string serviceName)
+        private async Task<bool> TryApplyWildcardMatchAsync(string appPath, string serviceName, WildcardRule rule)
         {
-            var matchingRule = _wildcardRuleService.Match(appPath);
-            if (matchingRule != null)
+            // A block wildcard only suppresses notifications; it needs no concrete rule.
+            if (!rule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase))
             {
-                if (matchingRule.Action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase) && ActionsService != null)
-                {
-                    ActionsService.ApplyWildcardMatch(appPath, serviceName, matchingRule);
-                }
                 return true;
             }
-            return false;
+
+            var backgroundTasks = BackgroundTaskService;
+            if (backgroundTasks == null)
+            {
+                return false;
+            }
+
+            return await backgroundTasks.ApplyWildcardMatchAsync(new ApplyWildcardMatchPayload
+            {
+                AppPath = appPath,
+                ServiceName = serviceName,
+                Rule = rule
+            });
         }
 
         private async Task<bool> CheckAutoAllowTrustedAsync(string appPath, string direction)
@@ -511,32 +628,60 @@ namespace MinimalFirewall
             return false;
         }
 
-        private bool IsNetworkNoise(string remoteIp)
+        internal static bool IsSystemProcessId(string processId)
         {
-            if (string.IsNullOrEmpty(remoteIp))
+            // Event 5157 can represent the process ID as a decimal or hexadecimal pointer.
+            bool hexPid = processId.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+            return uint.TryParse(hexPid ? processId.AsSpan(2) : processId.AsSpan(),
+                hexPid ? NumberStyles.AllowHexSpecifier : NumberStyles.None,
+                CultureInfo.InvariantCulture, out uint pid) && pid == 4;
+        }
+
+        private static bool IsSystemIcmpv6ToAllNodes(
+            string application, string processId, string protocol, string sourceIp, string destinationIp)
+        {
+            if (protocol != "58" || !PathResolver.IsSystemApplication(application) || !IsSystemProcessId(processId))
             {
                 return false;
             }
 
-            // Filter out Broadcasts 
-            if (remoteIp == "255.255.255.255")
+            // 5157 has no dedicated ICMP type field. Match only the reported link-local
+            // source and all-nodes destination pattern, without inferring a type from ports.
+            if (!IPAddress.TryParse(sourceIp, out var source) || !source.IsIPv6LinkLocal ||
+                !IPAddress.TryParse(destinationIp, out var destination) || !destination.IsIPv6Multicast)
+            {
+                return false;
+            }
+
+            destination.ScopeId = 0; // The interface zone does not change the multicast group.
+            return destination.Equals(Ipv6AllNodesMulticast);
+        }
+
+        private static bool IsNetworkNoise(string remoteIp)
+        {
+            if (!IPAddress.TryParse(
+                    remoteIp,
+                    out IPAddress? address))
+            {
+                return false;
+            }
+
+            if (address.Equals(IPAddress.Broadcast))
             {
                 return true;
             }
 
-            // Filter out Multicasts
-            if (remoteIp.StartsWith("224.") || remoteIp.StartsWith("239."))
+            byte[] bytes = address.GetAddressBytes();
+
+            if (address.AddressFamily ==
+                    System.Net.Sockets.AddressFamily.InterNetwork)
             {
-                return true;
+                return bytes[0] is >= 224 and <= 239;
             }
 
-            // Filter out IPv6 Multicasts 
-            if (remoteIp.StartsWith("ff", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return false;
+            return address.AddressFamily ==
+                       System.Net.Sockets.AddressFamily.InterNetworkV6 &&
+                   bytes[0] == 0xFF;
         }
 
         private void EnsureWfpAuditingEnabled()
@@ -583,16 +728,7 @@ namespace MinimalFirewall
             }
         }
 
-        public void ClearPendingNotification(string appPath, string direction, string remoteAddress, string remotePort, string protocol)
-        {
-            if (string.IsNullOrEmpty(appPath) || string.IsNullOrEmpty(direction))
-            {
-                return;
-            }
-
-            string key = $"{appPath}|{direction}|{remoteAddress}|{remotePort}|{protocol}";
-            _pendingNotifications.TryRemove(key, out _);
-        }
+        
 
         public void ClearPendingNotification(string appPath, string direction)
         {
@@ -626,9 +762,26 @@ namespace MinimalFirewall
                 : DateTime.UtcNow.Add(duration);
         }
 
+        internal void IgnoreNotificationsForApp(string appPath, TimeSpan duration)
+        {
+            if (string.IsNullOrWhiteSpace(appPath) || duration <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            DateTime deadline = duration == TimeSpan.MaxValue
+                ? DateTime.MaxValue
+                : DateTime.UtcNow.Add(duration);
+            _ignoredApps.AddOrUpdate(appPath, deadline, (_, existing) => existing > deadline ? existing : deadline);
+        }
+
+        internal bool ShouldIgnoreNotification(string appPath) =>
+            HasActiveSnooze(_ignoredApps, appPath) || _wildcardRuleService.ShouldIgnoreNotification(appPath);
+
         public void ClearAllSnoozes()
         {
             _snoozedApps.Clear();
+            _ignoredApps.Clear();
             _logAction("[EventListener] Cleared all snoozes.");
         }
 
@@ -639,17 +792,27 @@ namespace MinimalFirewall
                 return false;
             }
 
-            if (_snoozedApps.TryGetValue(appPath, out DateTime snoozeUntil))
+            return !HasActiveSnooze(_snoozedApps, appPath) &&
+                !HasActiveSnooze(_ignoredApps, appPath) &&
+                _isLockdownEnabled();
+        }
+
+        private static bool HasActiveSnooze(ConcurrentDictionary<string, DateTime> snoozes, string appPath)
+        {
+            while (snoozes.TryGetValue(appPath, out DateTime snoozeUntil))
             {
                 if (DateTime.UtcNow < snoozeUntil)
                 {
-                    return false;
+                    return true;
                 }
 
-                _snoozedApps.TryRemove(appPath, out _);
+                if (snoozes.TryRemove(new KeyValuePair<string, DateTime>(appPath, snoozeUntil)))
+                {
+                    break;
+                }
             }
 
-            return _isLockdownEnabled();
+            return false;
         }
 
         private static string ParseDirectionFromCode(int directionCode)

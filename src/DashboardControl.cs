@@ -80,7 +80,8 @@ namespace MinimalFirewall
 
             DataGridViewHelper.RestoreColumnSettings(
                 dashboardDataGridView,
-                _appSettings.DashboardColumns);
+                _appSettings.DashboardColumns,
+                _appSettings);
 
             NormalizeDashboardColumns();
 
@@ -201,7 +202,7 @@ namespace MinimalFirewall
         {
             if (dashIconColumn != null)
             {
-                dashIconColumn.Visible = visible;
+                dashIconColumn.Visible = visible && DataGridViewHelper.IsColumnVisible(_appSettings.DashboardColumns, dashIconColumn.Name);
                 dashboardDataGridView.InvalidateColumn(dashIconColumn.Index);
             }
         }
@@ -521,14 +522,24 @@ namespace MinimalFirewall
             }
         }
 
-        private void CreateWildcardRuleToolStripMenuItem_Click(object sender, EventArgs e)
+        private async void CreateWildcardRuleToolStripMenuItem_Click(object sender, EventArgs e)
         {
             if (GetSelectedPendingConnection() is { } pending)
             {
                 using var wildcardDialog = new WildcardCreatorForm(_wildcardRuleService, pending.AppPath, _appSettings);
-                if (wildcardDialog.ShowDialog(FindForm()) == DialogResult.OK)
+                if (wildcardDialog.ShowDialog(FindForm()) != DialogResult.OK)
                 {
-                    _viewModel.CreateWildcardRule(pending, wildcardDialog.NewRule);
+                    return;
+                }
+
+                bool applied = await _viewModel.CreateWildcardRuleAsync(pending, wildcardDialog.NewRule);
+                if (!applied && !IsDisposed)
+                {
+                    string message = wildcardDialog.NewRule.IsIgnore
+                        ? "Could not save the wildcard Ignore rule."
+                        : "Windows Firewall could not apply the wildcard rule.";
+                    MessageBox.Show(FindForm(), message,
+                        "Wildcard rule not applied", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
         }
