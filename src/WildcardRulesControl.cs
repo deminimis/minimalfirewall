@@ -20,6 +20,21 @@ namespace MinimalFirewall
 
             wildcardDataGridView.AutoGenerateColumns = false;
             wildcardDataGridView.DataSource = _bindingSource;
+            wildcardDataGridView.CellFormatting += FormatIgnoreAction;
+        }
+
+        private void FormatIgnoreAction(object? sender, DataGridViewCellFormattingEventArgs e)
+        {
+            if (e.RowIndex < 0 || e.ColumnIndex != colAction.Index ||
+                wildcardDataGridView.Rows[e.RowIndex].DataBoundItem is not WildcardRule { IsIgnore: true } rule)
+            {
+                return;
+            }
+
+            e.Value = rule.IgnoreUntil is { } deadline && deadline > DateTimeOffset.UtcNow
+                ? $"Ignore until {deadline.ToLocalTime():g}"
+                : "Ignore (expired)";
+            e.FormattingApplied = true;
         }
 
         public void Initialize(WildcardRuleService wildcardRuleService, BackgroundFirewallTaskService backgroundTaskService, AppSettings appSettings)
@@ -27,6 +42,9 @@ namespace MinimalFirewall
             _wildcardRuleService = wildcardRuleService;
             _backgroundTaskService = backgroundTaskService;
             _appSettings = appSettings;
+            DataGridViewHelper.RestoreColumnSettings(wildcardDataGridView, appSettings.WildcardColumns, appSettings);
+            wildcardDataGridView.ColumnWidthChanged += (_, _) => DataGridViewHelper.SaveColumnSettings(wildcardDataGridView, appSettings.WildcardColumns, appSettings);
+            wildcardDataGridView.ColumnDisplayIndexChanged += (_, _) => DataGridViewHelper.SaveColumnSettings(wildcardDataGridView, appSettings.WildcardColumns, appSettings);
         }
 
         public void LoadRules()
@@ -46,7 +64,7 @@ namespace MinimalFirewall
             _bindingSource.DataSource = null;
         }
 
-        private void addRuleButton_Click(object sender, EventArgs e)
+        private async void addRuleButton_Click(object sender, EventArgs e)
         {
             if (_wildcardRuleService == null || _appSettings == null || _backgroundTaskService == null)
             {
@@ -57,6 +75,24 @@ namespace MinimalFirewall
             if (form.ShowDialog(FindForm()) == DialogResult.OK)
             {
                 var newRule = form.NewRule;
+
+                if (newRule.IsIgnore)
+                {
+                    bool saved = await _backgroundTaskService.AddWildcardRuleAsync(newRule);
+                    if (!IsDisposed)
+                    {
+                        if (saved)
+                        {
+                            LoadRules();
+                        }
+                        else
+                        {
+                            MessageBox.Show(FindForm(), "Could not save the wildcard Ignore rule.",
+                                "Wildcard rule not applied", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    }
+                    return;
+                }
 
                 _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, newRule));
 
