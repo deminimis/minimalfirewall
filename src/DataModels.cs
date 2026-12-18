@@ -205,6 +205,8 @@ public class PendingConnectionViewModel
 
     public string RemotePort { get; set; } = string.Empty;
     public string RemoteAddress { get; set; } = string.Empty;
+    public string LocalPort { get; set; } = string.Empty;
+    public string LocalAddress { get; set; } = string.Empty;
     public string FilterId { get; set; } = string.Empty;
     public string LayerId { get; set; } = string.Empty;
 
@@ -216,6 +218,8 @@ public class PendingConnectionViewModel
 
 public class WildcardRule
 {
+    internal const string IgnoreAction = "Ignore";
+
     public string FolderPath { get; set; } = string.Empty;
     public string ExeName { get; set; } = string.Empty;
     public string Action { get; set; } = string.Empty;
@@ -223,6 +227,12 @@ public class WildcardRule
     public string LocalPorts { get; set; } = "*";
     public string RemotePorts { get; set; } = "*";
     public string RemoteAddresses { get; set; } = "*";
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? IgnoreUntil { get; set; }
+
+    [JsonIgnore]
+    internal bool IsIgnore => string.Equals(Action?.Trim(), IgnoreAction, StringComparison.OrdinalIgnoreCase);
 }
 
 [JsonSerializable(typeof(List<WildcardRule>))]
@@ -282,6 +292,7 @@ public enum FirewallTaskType
     CreateAdvancedRule,
     EditAdvancedRule,
     AddWildcardRule,
+    ApplyWildcardMatch,
     SetGroupEnabledState,
     UpdateWildcardRule,
     RemoveWildcardRule,
@@ -295,6 +306,7 @@ public class FirewallTask
     public FirewallTaskType TaskType { get; set; }
     public object Payload { get; set; }
     public string Description { get; set; }
+    internal TaskCompletionSource<bool>? Completion { get; init; }
 
     public FirewallTask(FirewallTaskType taskType, object payload, string description = "Processing...")
     {
@@ -378,6 +390,12 @@ public sealed record ApplicationRuleDeletionPreview
     public IReadOnlyList<string> RuleTypes { get; init; } = [];
 }
 public record DeleteWildcardRulePayload { public WildcardRule Wildcard { get; init; } = new(); }
+    public sealed record ApplyWildcardMatchPayload
+{
+    public string AppPath { get; init; } = string.Empty;
+    public string ServiceName { get; init; } = string.Empty;
+    public WildcardRule Rule { get; init; } = new();
+}
 public record ProcessPendingConnectionPayload { public PendingConnectionViewModel PendingConnection { get; init; } = new(); public string Decision { get; init; } = ""; public TimeSpan Duration { get; init; } = default; public bool TrustPublisher { get; init; } = false; }
 public record ForeignRuleChangePayload { public FirewallRuleChange Change { get; init; } = new(); public bool Acknowledge { get; init; } = true; }
 public record AllForeignRuleChangesPayload { public List<FirewallRuleChange> Changes { get; init; } = []; }
