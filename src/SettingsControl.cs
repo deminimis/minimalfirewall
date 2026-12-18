@@ -125,6 +125,7 @@ namespace MinimalFirewall
                 Row(startOnStartupSwitch),
                 Row(darkModeSwitch, autoThemeSwitch),
                 Row(popupsSwitch),
+                Row(keepNotificationsOnTopSwitch),
                 Row(showAppIconsSwitch),
                 Row(trafficMonitorSwitch),
                 Row(loggingSwitch),
@@ -342,6 +343,7 @@ namespace MinimalFirewall
             darkModeSwitch.Checked = _appSettings.Theme == "Dark" || (_appSettings.Theme == "Auto" && Theme.IsSystemDarkMode());
             darkModeSwitch.Enabled = !autoThemeSwitch.Checked;
             popupsSwitch.Checked = _appSettings.IsPopupsEnabled;
+            keepNotificationsOnTopSwitch.Checked = _appSettings.KeepNotificationsOnTop;
             loggingSwitch.Checked = _appSettings.IsLoggingEnabled;
             autoRefreshTextBox.Text = _appSettings.AutoRefreshIntervalMinutes.ToString();
             trafficMonitorSwitch.Checked = _appSettings.IsTrafficMonitorEnabled;
@@ -351,6 +353,7 @@ namespace MinimalFirewall
             auditAlertsSwitch.Checked = _appSettings.AlertOnForeignRules;
             managePublishersButton.Enabled = true;
             dnsRefreshNumericUpDown.Value = _appSettings.DnsRefreshIntervalMinutes > 0 ? _appSettings.DnsRefreshIntervalMinutes : 4;
+            searchEngineComboBox.SelectedItem = searchEngineComboBox.Items.Contains(_appSettings.SearchEngine) ? _appSettings.SearchEngine : "Google";
         }
 
         public void SaveSettingsFromUI()
@@ -366,6 +369,7 @@ namespace MinimalFirewall
             // _appSettings.Theme in sync; this line only runs on form close and must not clobber it.
             _appSettings.Theme = autoThemeSwitch.Checked ? "Auto" : (darkModeSwitch.Checked ? "Dark" : "Light");
             _appSettings.IsPopupsEnabled = popupsSwitch.Checked;
+            _appSettings.KeepNotificationsOnTop = keepNotificationsOnTopSwitch.Checked;
             _appSettings.IsLoggingEnabled = loggingSwitch.Checked;
 
             if (int.TryParse(autoRefreshTextBox.Text, out int val) && val >= 1)
@@ -389,6 +393,7 @@ namespace MinimalFirewall
             IconVisibilityChanged?.Invoke();
             AutoRefreshTimerChanged?.Invoke();
             _appSettings.DnsRefreshIntervalMinutes = (int)dnsRefreshNumericUpDown.Value;
+            if (searchEngineComboBox.SelectedItem is string engine) _appSettings.SearchEngine = engine;
             _appSettings.Save();
         }
 
@@ -466,6 +471,11 @@ namespace MinimalFirewall
         private void PopupsSwitch_CheckedChanged(object? sender, EventArgs e)
         {
             _appSettings?.IsPopupsEnabled = popupsSwitch.Checked;
+        }
+
+        private void KeepNotificationsOnTopSwitch_CheckedChanged(object? sender, EventArgs e)
+        {
+            _appSettings?.KeepNotificationsOnTop = keepNotificationsOnTopSwitch.Checked;
         }
 
         private void LoggingSwitch_CheckedChanged(object? sender, EventArgs e)
@@ -926,10 +936,27 @@ namespace MinimalFirewall
             }
         }
 
-        private void DnsRefreshNumericUpDown_ValueChanged(object sender, EventArgs e)
+        private void DnsRefreshNumericUpDown_ValueChanged(
+            object sender,
+            EventArgs e)
         {
-            SaveSettingsFromUI();
-            _appSettings.QueueSave();
+            int value = (int)dnsRefreshNumericUpDown.Value;
+
+            if (_appSettings != null &&
+                value != _appSettings.DnsRefreshIntervalMinutes)
+            {
+                _appSettings.DnsRefreshIntervalMinutes = value;
+                _appSettings.QueueSave();
+            }
+        }
+
+        private void SearchEngineComboBox_SelectedIndexChanged(object? sender, EventArgs e)
+        {
+            if (_appSettings != null &&
+                searchEngineComboBox.SelectedItem is string engine)
+            {
+                _appSettings.SearchEngine = engine;
+            }
         }
 
         private void Label1_Click(object sender, EventArgs e)

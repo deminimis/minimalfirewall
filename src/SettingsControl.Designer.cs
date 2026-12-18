@@ -43,6 +43,7 @@ namespace MinimalFirewall
             autoRefreshTextBox = new TextBox();
             loggingSwitch = new CheckBox();
             popupsSwitch = new CheckBox();
+            keepNotificationsOnTopSwitch = new CheckBox();
             darkModeSwitch = new CheckBox();
             autoThemeSwitch = new CheckBox();
             startOnStartupSwitch = new CheckBox();
@@ -58,6 +59,8 @@ namespace MinimalFirewall
             label1 = new Label();
             dnsRefreshNumericUpDown = new NumericUpDown();
             themedLabel1 = new DarkModeForms.ThemedLabel();
+            searchEngineLabel = new DarkModeForms.ThemedLabel();
+            searchEngineComboBox = new ComboBox();
             coffeePanel.SuspendLayout();
             ((System.ComponentModel.ISupportInitialize)coffeePictureBox).BeginInit();
             mainSettingsPanel.SuspendLayout();
@@ -435,6 +438,17 @@ namespace MinimalFirewall
             popupsSwitch.UseVisualStyleBackColor = true;
             popupsSwitch.CheckedChanged += PopupsSwitch_CheckedChanged;
             // 
+            // keepNotificationsOnTopSwitch
+            //
+            keepNotificationsOnTopSwitch.AutoSize = true;
+            keepNotificationsOnTopSwitch.Location = new Point(306, 197);
+            keepNotificationsOnTopSwitch.Margin = new Padding(4, 3, 4, 3);
+            keepNotificationsOnTopSwitch.Name = "keepNotificationsOnTopSwitch";
+            keepNotificationsOnTopSwitch.TabIndex = 43;
+            keepNotificationsOnTopSwitch.Text = "Keep notifications on top";
+            keepNotificationsOnTopSwitch.UseVisualStyleBackColor = true;
+            keepNotificationsOnTopSwitch.CheckedChanged += KeepNotificationsOnTopSwitch_CheckedChanged;
+            //
             // darkModeSwitch
             // 
             darkModeSwitch.AutoSize = true;
@@ -490,6 +504,8 @@ namespace MinimalFirewall
             mainSettingsPanel.BackColor = Color.FromArgb(43, 43, 43);
             mainSettingsPanel.BorderStyle = BorderStyle.FixedSingle;
             mainSettingsPanel.Controls.Add(themedLabel1);
+            mainSettingsPanel.Controls.Add(searchEngineLabel);
+            mainSettingsPanel.Controls.Add(searchEngineComboBox);
             mainSettingsPanel.Controls.Add(dnsRefreshNumericUpDown);
             mainSettingsPanel.Controls.Add(label1);
             mainSettingsPanel.Controls.Add(coffeeLinkLabel);
@@ -522,6 +538,7 @@ namespace MinimalFirewall
             mainSettingsPanel.Controls.Add(autoRefreshTextBox);
             mainSettingsPanel.Controls.Add(loggingSwitch);
             mainSettingsPanel.Controls.Add(popupsSwitch);
+            mainSettingsPanel.Controls.Add(keepNotificationsOnTopSwitch);
             mainSettingsPanel.Controls.Add(darkModeSwitch);
             mainSettingsPanel.Controls.Add(autoThemeSwitch);
             mainSettingsPanel.Controls.Add(startOnStartupSwitch);
@@ -682,6 +699,24 @@ namespace MinimalFirewall
             themedLabel1.TabIndex = 41;
             themedLabel1.Text = "minutes";
             // 
+            // searchEngineLabel
+            // 
+            searchEngineLabel.AutoSize = true;
+            searchEngineLabel.BackColor = Color.Transparent;
+            searchEngineLabel.Location = new Point(306, 163);
+            searchEngineLabel.Name = "searchEngineLabel";
+            searchEngineLabel.Text = "Web search:";
+            // 
+            // searchEngineComboBox
+            // 
+            searchEngineComboBox.DropDownStyle = ComboBoxStyle.DropDownList;
+            searchEngineComboBox.Items.AddRange(new object[] { "Google", "Bing", "DuckDuckGo" });
+            searchEngineComboBox.Location = new Point(400, 160);
+            searchEngineComboBox.Name = "searchEngineComboBox";
+            searchEngineComboBox.Size = new Size(130, 23);
+            searchEngineComboBox.TabIndex = 42;
+            searchEngineComboBox.SelectedIndexChanged += SearchEngineComboBox_SelectedIndexChanged;
+            // 
             // SettingsControl
             // 
             AutoScaleDimensions = new SizeF(7F, 16F);
@@ -727,6 +762,7 @@ namespace MinimalFirewall
         private System.Windows.Forms.TextBox autoRefreshTextBox;
         private System.Windows.Forms.CheckBox loggingSwitch;
         private System.Windows.Forms.CheckBox popupsSwitch;
+        private System.Windows.Forms.CheckBox keepNotificationsOnTopSwitch;
         private System.Windows.Forms.CheckBox darkModeSwitch;
         private System.Windows.Forms.CheckBox autoThemeSwitch;
         private System.Windows.Forms.CheckBox startOnStartupSwitch;
@@ -742,5 +778,7 @@ namespace MinimalFirewall
         private NumericUpDown dnsRefreshNumericUpDown;
         private Label label1;
         private DarkModeForms.ThemedLabel themedLabel1;
+        private DarkModeForms.ThemedLabel searchEngineLabel;
+        private ComboBox searchEngineComboBox;
     }
 }
