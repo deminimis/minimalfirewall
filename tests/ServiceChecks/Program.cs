@@ -62,6 +62,12 @@ internal static class Program
         monitor.ApplyPath(@"C:\Synthetic\tool.exe");
         Assert(applied.Last() == "Block (Outgoing)" && applied.Count == 3, "Changing a definition must apply Block without an open UI.");
         Assert(failures.Count == 0, "Synthetic wildcard application must succeed.");
+        // Runs for every process start on the machine: a path buffer per call grew the idle service to 490 MiB.
+        using var starts = new ServiceWildcardMonitor(_ => null, (_, _) => { }, failures.Add);
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++) starts.ApplyProcess(Environment.ProcessId);
+        allocated = (GC.GetAllocatedBytesForCurrentThread() - allocated) / 100;
+        Assert(allocated < 4096, $"A process start must not allocate a path buffer ({allocated} bytes).");
         Assert(FirewallEventListenerService.IsUnsafeSourceProfile(@"C:\Tools\app.exe", ""), "Unknown process identities must never be auto-authorized.");
         Assert(FirewallEventListenerService.IsUnsafeSourceProfile(@"C:\Tools\app.exe", FirstSid), "Unknown user profiles must fail closed.");
     }

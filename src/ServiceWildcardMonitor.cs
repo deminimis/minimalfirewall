@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Management;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
 
@@ -22,6 +21,8 @@ internal sealed class ServiceWildcardMonitor : IDisposable
     private Task? _worker;
     private int _rescan;
     private int _disposed;
+    // Only the worker resolves process IDs, so one buffer serves every process start.
+    private readonly char[] _path = new char[32768];
 
     internal ServiceWildcardMonitor(Func<string, WildcardRule?> match,
         Action<string, WildcardRule> apply, Action<Exception> onError)
@@ -113,13 +114,12 @@ internal sealed class ServiceWildcardMonitor : IDisposable
         finally { foreach (var process in processes) process.Dispose(); }
     }
 
-    private void ApplyProcess(int processId)
+    internal void ApplyProcess(int processId)
     {
         using var process = OpenProcess(0x1000, false, processId);
         if (process.IsInvalid) return; // Exited or protected processes are expected.
-        var path = new StringBuilder(32768);
-        int length = path.Capacity;
-        if (QueryFullProcessImageName(process, 0, path, ref length)) ApplyPath(path.ToString());
+        int length = _path.Length;
+        if (QueryFullProcessImageName(process, 0, _path, ref length)) ApplyPath(new string(_path, 0, length));
     }
 
     private void Report(Exception error)
@@ -157,5 +157,5 @@ internal sealed class ServiceWildcardMonitor : IDisposable
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags,
-        StringBuilder path, ref int length);
+        [Out] char[] path, ref int length);
 }
