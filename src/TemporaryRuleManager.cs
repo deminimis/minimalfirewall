@@ -12,9 +12,13 @@ namespace MinimalFirewall
         private readonly ConcurrentDictionary<string, DateTime> _temporaryRules;
         private readonly object _fileLock = new object();
 
-        public TemporaryRuleManager()
+        public TemporaryRuleManager() : this(ConfigPathManager.GetConfigPath("temporary_rules.json"))
         {
-            _storagePath = ConfigPathManager.GetConfigPath("temporary_rules.json");
+        }
+
+        internal TemporaryRuleManager(string storagePath)
+        {
+            _storagePath = storagePath;
             _temporaryRules = Load();
         }
 
@@ -39,7 +43,7 @@ namespace MinimalFirewall
             return new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         }
 
-        private void Save()
+        private void Save(bool requirePersistence = false)
         {
             lock (_fileLock)
             {
@@ -56,7 +60,7 @@ namespace MinimalFirewall
                     string json = JsonSerializer.Serialize(rulesToSave, TempRuleJsonContext.Default.DictionaryStringDateTime);
                     FileUtility.WriteAllTextAtomic(_storagePath, json);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!requirePersistence)
                 {
                     Debug.WriteLine($"[ERROR] Failed to save temporary rules: {ex.Message}");
                 }
@@ -67,6 +71,25 @@ namespace MinimalFirewall
         {
             _temporaryRules[ruleName] = expiryTimeUtc;
             Save();
+        }
+
+        internal void AddPersisted(string ruleName, DateTime expiryTimeUtc)
+        {
+            lock (_fileLock)
+            {
+                if (!_temporaryRules.TryAdd(ruleName, expiryTimeUtc))
+                    throw new InvalidOperationException($"Temporary rule '{ruleName}' is already tracked.");
+
+                try
+                {
+                    Save(requirePersistence: true);
+                }
+                catch
+                {
+                    _temporaryRules.TryRemove(ruleName, out _);
+                    throw;
+                }
+            }
         }
 
         public void Remove(string ruleName)
