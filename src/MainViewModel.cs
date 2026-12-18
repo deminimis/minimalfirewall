@@ -115,7 +115,7 @@ namespace MinimalFirewall
 
         public async Task RefreshRulesDataAsync(CancellationToken token, IProgress<int>? progress = null)
         {
-            ApplicationRules = await _dataService.GetAllFirewallRulesAsync(token);
+            ApplicationRules = [.. await _dataService.GetAllFirewallRulesAsync(token), .. GetWslRules()];
             token.ThrowIfCancellationRequested();
 
             // New list: the data service may return its cached list.
@@ -132,6 +132,7 @@ namespace MinimalFirewall
             // rules at startup, before any tab loads the Windows rules); the next load adds them.
             if (!_rulesLoaded) return;
             AllAggregatedRules = [.. AllAggregatedRules.Where(r => !r.IsWsl), .. GetWslRules()];
+            ApplicationRules = [.. ApplicationRules.Where(r => !r.IsWsl), .. GetWslRules()];
         }
 
         private IEnumerable<AggregatedRuleViewModel> GetWslRules()
@@ -148,6 +149,9 @@ namespace MinimalFirewall
                     ApplicationName = isPath ? bridge.ToWindowsPath(r.Data) : string.Empty,
                     InboundStatus = "N/A",
                     OutboundStatus = r.Action == "allow" ? Actions.Allow.ToString() : Actions.Block.ToString(),
+                    // The Applications view reads the single-rule fields.
+                    Status = r.Action == "allow" ? Actions.Allow.ToString() : Actions.Block.ToString(),
+                    Direction = Directions.Outgoing,
                     IsEnabled = r.Enabled,
                     Type = RuleType.Program,
                     // Rules created from Minimal Firewall popups count as its own rules.

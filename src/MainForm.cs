@@ -192,6 +192,7 @@ namespace MinimalFirewall
                 {
                     _mainViewModel.MergeWslRules();
                     rulesControl1.ApplyRulesFilters();
+                    applicationsControl1.RefreshApplications();
                 });
             };
             _wslBridge.Failed += step => SafeInvoke(() => ShowWslSetupStep(step));
