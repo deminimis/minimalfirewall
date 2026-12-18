@@ -35,6 +35,10 @@ Check(parsed.Protocol == "tcp" && parsed.DstIp == "93.184.215.14" && parsed.DstP
 Check(parsed.UserId == 1000 && parsed.ProcessId == 300_000 && parsed.ProcessPath == "/usr/bin/curl", "a connection's process must be decoded (multi-byte varints included)");
 Check(parsed.ProcessArgs.SequenceEqual(["curl", "https://example.com"]), "repeated process arguments must be kept in order");
 
+foreach (string code in new[] { "distro", "systemd", "packages", "service" })
+    Check(WslSetupStep.For(code).Commands is { Length: > 0 } commands && !commands.Contains('\n'), $"setup step {code} must offer a one-line command (sudo would read a second line as the password)");
+Check(WslSetupStep.For("version", "1.6.0").Problem.Contains("1.6.0"), "an unsupported OpenSnitch version must be named");
+
 Check(OpenSnitchProtocol.MapDecision("Allow", default) == ("allow", "always"), "Allow must save a permanent allow rule");
 Check(OpenSnitchProtocol.MapDecision("Block", default) == ("deny", "always"), "Block must save a permanent deny rule");
 Check(OpenSnitchProtocol.MapDecision("TemporaryAllow", TimeSpan.FromMinutes(5)) == ("allow", "300s"), "a temporary allow must use an opensnitch duration");
