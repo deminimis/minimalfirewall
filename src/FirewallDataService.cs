@@ -620,6 +620,23 @@ namespace MinimalFirewall
             return true;
         }
 
+        // False when a limit cannot be checked against the connection, so the user is asked instead.
+        internal static bool WildcardCoversConnection(
+            WildcardRule rule,
+            PendingConnectionViewModel pending)
+        {
+            if (!int.TryParse(pending.Protocol, out int protocol))
+            {
+                protocol = -1;
+            }
+
+            return ProtocolMatches(rule.Protocol, protocol) &&
+                Covers(rule.LocalPorts, pending.LocalPort, PortMatches) &&
+                Covers(rule.RemotePorts, pending.RemotePort, PortMatches) &&
+                Covers(rule.RemoteAddresses, pending.RemoteAddress,
+                    (ruleValue, eventValue) => AddressMatches(ruleValue, eventValue, allowLocalSubnet: true));
+        }
+
         private static bool ProtocolMatches(
             int ruleProtocol,
             int eventProtocol)

@@ -952,6 +952,8 @@ namespace MinimalFirewall
                 using var wildcardDialog = new WildcardCreatorForm(_wildcardRuleService, pending.AppPath, _appSettings);
                 if (wildcardDialog.ShowDialog(this) != DialogResult.OK)
                 {
+                    // opensnitchd holds the connection until it gets an answer.
+                    pending.WslReply?.Invoke("Ignore", default);
                     _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                     return;
                 }
