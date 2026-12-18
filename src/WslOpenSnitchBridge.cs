@@ -13,22 +13,26 @@ namespace MinimalFirewall
     {
         private const string BridgeScript = """
 import base64, json, os, queue, socket, sys, threading
+# ERROR codes are explained to the user by WslSetupStep, in the order they have to be fixed.
+if not os.path.isdir('/run/systemd/system'):
+    print('ERROR systemd', flush=True)
+    sys.exit(1)
 try:
     import grpc
     from concurrent import futures
 except ImportError:
-    print('ERROR python3-grpcio is not installed (sudo apt install python3-grpcio)', flush=True)
+    print('ERROR packages', flush=True)
     sys.exit(1)
 if not os.path.exists('/usr/bin/opensnitchd'):
-    print('ERROR opensnitchd is not installed (sudo apt install opensnitch)', flush=True)
+    print('ERROR packages', flush=True)
     sys.exit(1)
 # The ui.proto Action values used for rule changes differ in later OpenSnitch versions.
 version = os.popen('opensnitchd -version 2>&1').read().strip()
 if not version.startswith('1.5.'):
-    print('ERROR opensnitchd %s is not supported (the bridge speaks the OpenSnitch 1.5 UI protocol)' % version, flush=True)
+    print('ERROR version %s' % version, flush=True)
     sys.exit(1)
 if os.system('systemctl is-active --quiet opensnitch') != 0:
-    print('ERROR the opensnitch service is not running (needs systemd=true in /etc/wsl.conf, then sudo systemctl enable --now opensnitch)', flush=True)
+    print('ERROR service', flush=True)
     sys.exit(1)
 SOCK = '/tmp/osui.sock'
 lock = threading.Lock()
@@ -294,8 +298,11 @@ reader()
             }
         }
 
-        // Raised with a user-facing message when a prerequisite is missing.
-        public event Action<string>? Failed;
+        // Raised with the next thing to do when a prerequisite is missing.
+        public event Action<WslSetupStep>? Failed;
+
+        // Raised when the bridge passed every prerequisite check.
+        public event Action? Connected;
 
         public WslOpenSnitchBridge(Action<string> log)
         {
@@ -329,7 +336,7 @@ reader()
             catch (Exception ex)
             {
                 _log($"[WSL] Could not start wsl.exe: {ex.Message}");
-                Failed?.Invoke($"Could not start wsl.exe: {ex.Message}");
+                Failed?.Invoke(WslSetupStep.For("distro"));
                 return;
             }
             if (_process == null) return;
@@ -397,9 +404,7 @@ reader()
                 Stop();
                 if (!reported)
                 {
-                    Failed?.Invoke(started
-                        ? "the WSL bridge stopped (WSL was shut down or restarted); turn the setting off and on to reconnect"
-                        : "wsl.exe exited before the bridge started (needs a default WSL 2 distro with python3)");
+                    Failed?.Invoke(WslSetupStep.For(started ? "stopped" : "distro"));
                 }
             }
         }
@@ -412,6 +417,7 @@ reader()
                 started = true;
                 _distro = parts[1];
                 _log($"[WSL] OpenSnitch bridge listening in {_distro}.");
+                Connected?.Invoke();
             }
             else if (parts[0] == "ASK" && parts.Length == 3 && long.TryParse(parts[1], out long id))
             {
@@ -439,7 +445,7 @@ reader()
             {
                 _log($"[WSL] {line}");
                 reported = true;
-                Failed?.Invoke(line[6..]);
+                Failed?.Invoke(WslSetupStep.For(parts.ElementAtOrDefault(1) ?? "", parts.ElementAtOrDefault(2) ?? ""));
             }
             else
             {
