@@ -55,7 +55,7 @@ namespace MinimalFirewall
             ignoreButton = new DarkModeForms.ThemedButton { Name = "ignoreButton", Text = "Ignore " + (char)0x25BE };
             searchOnlineButton = new LinkLabel { Name = "searchOnlineButton", Text = "Search online", AutoSize = true, Margin = new Padding(0, 0, 16, 0) };
             copyDetailsButton = new LinkLabel { Name = "copyDetailsButton", Text = "Copy details", AutoSize = true, Margin = new Padding(0, 0, 16, 0) };
-            createWildcardButton = new LinkLabel { Name = "createWildcardButton", Text = "Create wildcard rule...", AutoSize = true, Margin = Padding.Empty };
+            createWildcardButton = new LinkLabel { Name = "createWildcardButton", Text = "Create rule...", AutoSize = true, Margin = Padding.Empty };
             allowButton.Click += AllowButton_Click;
             blockButton.Click += BlockButton_Click;
             ignoreButton.Click += IgnoreButton_Click;
