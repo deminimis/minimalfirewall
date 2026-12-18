@@ -40,6 +40,7 @@ namespace MinimalFirewall
         private PublisherWhitelistService _whitelistService = null!;
         private BackgroundFirewallTaskService _backgroundTaskService = null!;
         private WslOpenSnitchBridge _wslBridge = null!;
+        private bool _wslSetupRetried;
         private MainViewModel _mainViewModel = null!;
         private readonly Queue<PendingConnectionViewModel> _popupQueue = [];
         private volatile bool _isPopupVisible = false;
@@ -192,12 +193,56 @@ namespace MinimalFirewall
                     rulesControl1.ApplyRulesFilters();
                 });
             };
-            _wslBridge.Failed += msg => SafeInvoke(() => MessageBox.Show(this,
-                $"WSL filtering is not active: {msg}.\n\nPrerequisites in the default WSL 2 distro:\n" +
-                "  sudo apt install opensnitch python3-grpcio\n  sudo systemctl enable --now opensnitch\n" +
-                "systemd must be enabled ([boot] systemd=true in /etc/wsl.conf).\n\nTurn the setting off and on again after installing.",
-                "Filter WSL programs", MessageBoxButtons.OK, MessageBoxIcon.Warning));
+            _wslBridge.Failed += step => SafeInvoke(() => ShowWslSetupStep(step));
+            _wslBridge.Connected += () => SafeInvoke(() =>
+            {
+                if (!_wslSetupRetried) return;
+                _wslSetupRetried = false;
+                BeginInvoke(() => MessageBox.Show(this, "WSL filtering is active. While Lockdown Mode is on, new Linux programs now ask before they connect.",
+                    "Filter WSL programs", MessageBoxButtons.OK, MessageBoxIcon.Information));
+            });
             if (_appSettings.WslOpenSnitchEnabled) _wslBridge.Start();
+        }
+
+        // Guides the user through one missing prerequisite at a time; nothing is installed without them.
+        private void ShowWslSetupStep(WslSetupStep step)
+        {
+            _wslSetupRetried = false;
+            var page = new TaskDialogPage
+            {
+                Caption = "Filter WSL programs",
+                Heading = step.Problem,
+                Text = step.Commands.Length > 0 ? $"{step.Instructions}\n\n{step.Commands}" : step.Instructions,
+                Footnote = "WSL programs are not filtered until this is done.",
+                Icon = TaskDialogIcon.Warning,
+                SizeToContent = true,
+                AllowCancel = true,
+            };
+            if (step.Commands.Length > 0)
+            {
+                var copy = new TaskDialogButton(step.RunInWsl ? "Copy command and open WSL" : "Copy command") { AllowCloseDialog = false };
+                copy.Click += (_, _) =>
+                {
+                    try
+                    {
+                        Clipboard.SetText(step.Commands);
+                        if (step.RunInWsl) Process.Start(new ProcessStartInfo("wsl.exe", "--cd ~") { UseShellExecute = true });
+                    }
+                    catch (Exception ex) when (ex is ExternalException or Win32Exception)
+                    {
+                        _activityLogger.LogException("WslSetup", ex);
+                    }
+                };
+                page.Buttons.Add(copy);
+            }
+            var retry = new TaskDialogButton("Check again");
+            page.Buttons.Add(retry);
+            page.Buttons.Add(TaskDialogButton.Close);
+
+            if (TaskDialog.ShowDialog(this, page) != retry) return;
+            _wslSetupRetried = true;
+            _wslBridge.Stop();
+            _wslBridge.Start();
         }
 
         private void OnQueueCountChanged(int count)
