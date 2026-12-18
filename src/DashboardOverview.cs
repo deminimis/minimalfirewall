@@ -69,8 +69,11 @@ namespace MinimalFirewall
             UpdateHeight();
         }
 
+        // Font.Height can be a pixel less than what TextRenderer draws, which cut the descenders.
+        private int LineHeight => TextRenderer.MeasureText("Ag", Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Height;
+
         // Counters row, then the chart and the decisions side by side, five lines high.
-        private void UpdateHeight() => Height = Font.Height * 8;
+        private void UpdateHeight() => Height = LineHeight * 8;
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -78,7 +81,7 @@ namespace MinimalFirewall
             RollBuckets(_alertsPerHour, ref _currentHour, DateTime.Now);
 
             Graphics g = e.Graphics;
-            int line = Font.Height;
+            int line = LineHeight;
             int pad = line / 2;
             int columnWidth = (ClientSize.Width - 3 * pad) / 2;
             if (columnWidth <= 0)
@@ -109,7 +112,7 @@ namespace MinimalFirewall
 
         private void DrawChart(Graphics g, Rectangle area, Color dim)
         {
-            int line = Font.Height;
+            int line = LineHeight;
             int peak = _alertsPerHour.Max();
             DrawText(g, peak > 0 ? $"Alerts per hour, last 24 h (peak {peak})" : "Alerts per hour, last 24 h", area.X, area.Y, dim, area.Width);
 
@@ -134,7 +137,7 @@ namespace MinimalFirewall
 
         private void DrawDecisions(Graphics g, Rectangle area, Color dim, Color text)
         {
-            int line = Font.Height;
+            int line = LineHeight;
             DrawText(g, "Recent decisions", area.X, area.Y, dim, area.Width);
             if (_decisions.Count == 0)
             {
@@ -166,7 +169,7 @@ namespace MinimalFirewall
         private int DrawText(Graphics g, string value, int x, int y, Color color, int width = 0)
         {
             int measured = Measure(g, value);
-            TextRenderer.DrawText(g, value, Font, new Rectangle(x, y, width > 0 ? width : measured, Font.Height), color, Flags);
+            TextRenderer.DrawText(g, value, Font, new Rectangle(x, y, width > 0 ? width : measured, LineHeight), color, Flags);
             return measured;
         }
 
