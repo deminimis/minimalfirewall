@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report an issue or unexpected behavior.
+title: "[Bug] "
+labels: ["bug"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Issue Details
+        Help us identify and reproduce the issue. Please provide clear, relevant information.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and what you expected to happen.
+      placeholder: |
+        Actual behavior:
+        
+        Expected behavior:
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Provide the steps needed to reproduce the issue.
+      placeholder: |
+        1. Open...
+        2. Navigate to...
+        3. Observe...
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+
+        ## Environment
+        Specify where the issue occurs.
+
+  - type: input
+    id: version
+    attributes:
+      label: Application Version
+      placeholder: "e.g., v1.2.0"
+    validations:
+      required: false
+
+  - type: input
+    id: environment
+    attributes:
+      label: System Information
+      placeholder: "e.g., Windows 11, Chrome 120"
+    validations:
+      required: false
+
+  - type: markdown
+    attributes:
+      value: |
+        ---
+
+        ## Supporting Information
+        Include any additional details that may help with investigation.
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs, Screenshots & Additional Context
+      description: Attach relevant evidence, error messages, or supporting information.
+      placeholder: Add any relevant information here.
+    validations:
+      required: false
