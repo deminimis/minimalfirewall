@@ -34,6 +34,26 @@ internal static class ConnectionEventChecks
         await Check("Ordinary blocked outbound application", shouldNotify: true,
             app: @"C:\Fixture\app.exe", protocol: "6", direction: "%%14593", destination: "2001:db8::2", pid: "0");
 
+        // A service host that could not be identified is reported as "Unknown Service", and a decision
+        // on that popup creates one rule for each word. Issue #238: the Block rule must stop the popup.
+        string serviceHost = Path.Combine(Environment.SystemDirectory, "svchost.exe");
+        await Check("Unidentified service host", true, app: serviceHost, protocol: "6", direction: "%%14593", destination: "2001:db8::2", pid: "0");
+        await Check("Unidentified service host after Block", false, app: serviceHost, protocol: "6", direction: "%%14593",
+            destination: "2001:db8::2", pid: "0", rule: ServiceRule("Unknown", "Block"));
+        // That Allow rule opens nothing in Windows, so the popup must stay.
+        await Check("Unidentified service host after Allow", true, app: serviceHost, protocol: "6", direction: "%%14593",
+            destination: "2001:db8::2", pid: "0", rule: ServiceRule("Unknown", "Allow"));
+        await Check("Unidentified service host with a rule for another service", true, app: serviceHost, protocol: "6", direction: "%%14593",
+            destination: "2001:db8::2", pid: "0", rule: ServiceRule("Dnscache", "Block"));
+
+        AdvancedRuleViewModel ServiceRule(string service, string status) => new()
+        {
+            Name = "MFW - " + service, IsEnabled = true, Status = status, Direction = Directions.Outgoing, Protocol = 6,
+            ApplicationName = PathResolver.NormalizePath(serviceHost), ServiceName = service, LocalPorts = "*", RemotePorts = "*",
+            LocalAddresses = "*", RemoteAddresses = "*", Profiles = "All", InterfaceTypes = "All", IcmpTypesAndCodes = "",
+            Grouping = MFWConstants.MainRuleGroup
+        };
+
         const string peer = "2001:db8::1";
         const string local = "2001:db8::2";
         await Check("Incoming System ICMPv6", true, source: peer, destination: local, pid: "4", destPort: "128");
