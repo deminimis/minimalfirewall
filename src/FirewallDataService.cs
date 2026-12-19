@@ -473,6 +473,9 @@ namespace MinimalFirewall
 
             HashSet<string>? eventServices = GetEventServices(
                 pending.ServiceName);
+            bool unknownService = pending.ServiceName.Equals(
+                "Unknown Service",
+                StringComparison.OrdinalIgnoreCase);
 
             List<AdvancedRuleViewModel> rules =
                  await GetEventMatchRulesAsync();        
@@ -493,6 +496,17 @@ namespace MinimalFirewall
                         rule,
                         pending,
                         eventProtocol))
+                {
+                    continue;
+                }
+
+                // "Unknown Service" is a placeholder, so an Allow rule named after it opens nothing.
+                if (unknownService &&
+                    !string.IsNullOrWhiteSpace(rule.ServiceName) &&
+                    rule.ServiceName != "*" &&
+                    !rule.Status.Equals(
+                        "Block",
+                        StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -560,23 +574,18 @@ namespace MinimalFirewall
         private static HashSet<string>? GetEventServices(
     string? serviceNames)
         {
-            if (string.IsNullOrWhiteSpace(serviceNames) ||
-                serviceNames.Equals(
-                    "Unknown Service",
-                    StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(serviceNames))
             {
                 return null;
             }
 
+            // "Unknown Service" is split like any other name: blocking it creates
+            // one rule for "Unknown" and one for "Service".
             HashSet<string> services = serviceNames
                 .Split(
                     _separators,
                     StringSplitOptions.RemoveEmptyEntries |
                     StringSplitOptions.TrimEntries)
-                .Where(service =>
-                    !service.Equals(
-                        "Unknown Service",
-                        StringComparison.OrdinalIgnoreCase))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             return services.Count == 0 ? null : services;
