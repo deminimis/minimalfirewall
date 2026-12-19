@@ -123,9 +123,9 @@ internal sealed class ServiceWildcardMonitor : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _watcher?.Dispose(); // First: stopping delivers the last events, which a closed queue would report as full.
         _stop.Cancel();
         _pending.Writer.TryComplete();
-        _watcher?.Dispose();
         if (_worker != null && !_worker.Wait(TimeSpan.FromSeconds(2)))
             Report(new TimeoutException("Draining the process-start monitor exceeded two seconds."));
         _stop.Dispose();
