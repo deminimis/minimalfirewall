@@ -34,6 +34,18 @@ internal static class ConnectionEventChecks
         await Check("Ordinary blocked outbound application", shouldNotify: true,
             app: @"C:\Fixture\app.exe", protocol: "6", direction: "%%14593", destination: "2001:db8::2", pid: "0");
 
+        // Issue #238: Block on a System popup must create a rule, and that rule must stop the popup.
+        Assert(FirewallActionsService.BlocksSystem("System", "Block (Outgoing)") && !FirewallActionsService.BlocksSystem("System", "Allow (Outgoing)") &&
+            !FirewallActionsService.BlocksSystem(@"C:\Fixture\System", "Block (Outgoing)"), "Only Block on the literal System skips the file check.");
+        await Check("Outgoing System connection", true, protocol: "6", direction: "%%14593", destination: "2001:db8::2");
+        await Check("Outgoing System connection after Block", false, protocol: "6", direction: "%%14593", destination: "2001:db8::2",
+            rule: new()
+            {
+                Name = "MFW - System", IsEnabled = true, Status = "Block", Direction = Directions.Outgoing, Protocol = 256,
+                ApplicationName = "System", ServiceName = "", LocalPorts = "*", RemotePorts = "*", LocalAddresses = "*",
+                RemoteAddresses = "*", Profiles = "All", InterfaceTypes = "All", IcmpTypesAndCodes = "", Grouping = MFWConstants.MainRuleGroup
+            });
+
         const string peer = "2001:db8::1";
         const string local = "2001:db8::2";
         await Check("Incoming System ICMPv6", true, source: peer, destination: local, pid: "4", destPort: "128");

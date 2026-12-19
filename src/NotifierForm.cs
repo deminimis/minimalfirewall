@@ -203,6 +203,9 @@ namespace MinimalFirewall
             {
                 Add("Remote", string.IsNullOrEmpty(pending.RemoteAddress) ? null
                     : $"{pending.RemoteAddress}{(string.IsNullOrEmpty(pending.RemotePort) ? "" : ":" + pending.RemotePort)} {pending.ProtocolDisplay}");
+                if (PathResolver.IsSystemApplication(pending.AppPath) && string.IsNullOrEmpty(pending.ServiceName))
+                    Add("Warning", $"System is the Windows kernel. Block stops all its {pending.Direction.ToLowerInvariant()} connections, " +
+                        "such as shared folders and printers, even if another rule allows them.");
             }
             Add("Parent", string.IsNullOrEmpty(pending.ParentProcessName) ? pending.ParentProcessId
                 : $"{pending.ParentProcessName} (PID {pending.ParentProcessId})");
