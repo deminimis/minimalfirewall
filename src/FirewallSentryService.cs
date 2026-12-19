@@ -1,4 +1,5 @@
-using System.Management;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System.IO;
@@ -15,7 +16,22 @@ namespace MinimalFirewall
     {
         private readonly FirewallRuleService firewallService;
         private readonly AppSettings _appSettings;
-        private ManagementEventWatcher? _watcher;
+        // Windows keeps one value per local firewall rule here. A registry notification costs
+        // nothing while no rule changes; the former WMI query read every rule every 3 seconds.
+        private const string RulesKey = @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+        private const int RegNotifyChangeLastSet = 0x4;
+        private const int RegNotifyThreadAgnostic = 0x10000000;
+        private static readonly TimeSpan SettleDelay = TimeSpan.FromMilliseconds(500);
+        private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+
+        internal readonly record struct KnownRule(string Name, string Group, int ContentHash);
+
+        private readonly object _sync = new();
+        private readonly AutoResetEvent _signal = new(false);
+        private RegistryKey? _key;
+        private RegisteredWaitHandle? _wait;
+        private System.Threading.Timer? _settle;
+        private Dictionary<string, KnownRule> _known = [];
         private bool _isStarted = false;
 
         // Lightweight incremental queue
@@ -38,100 +54,230 @@ namespace MinimalFirewall
             _appSettings = appSettings;
         }
 
+        [DllImport("advapi32.dll")]
+        private static extern int RegNotifyChangeKeyValue(SafeRegistryHandle hKey, bool watchSubtree, int notifyFilter, SafeWaitHandle hEvent, bool asynchronous);
+
+        [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHLoadIndirectString(string source, [Out] char[] buffer, int length, IntPtr reserved);
+
         public void Start()
         {
-            if (_isStarted)
+            lock (_sync)
             {
-                return;
-            }
+                if (_isStarted)
+                {
+                    return;
+                }
 
-            try
-            {
-                var scope = new ManagementScope(@"root\StandardCimv2");
-                // Listen for rule change
-                var query = new WqlEventQuery(
-                    "SELECT * FROM __InstanceOperationEvent WITHIN 3 " +
-                    "WHERE TargetInstance ISA 'MSFT_NetFirewallRule' AND " +
-                    "(__Class = '__InstanceCreationEvent' OR __Class = '__InstanceModificationEvent' OR __Class = '__InstanceDeletionEvent')");
-
-                _watcher = new ManagementEventWatcher(scope, query);
-                _watcher.EventArrived += OnFirewallRuleChangeEvent;
-                _watcher.Start();
                 _isStarted = true;
-            }
-            catch (ManagementException ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[SENTRY ERROR] Failed to start WMI watcher: {ex.Message}");
+                _settle = new System.Threading.Timer(_ => ReadChanges());
+                _wait = ThreadPool.RegisterWaitForSingleObject(_signal, (_, _) => Schedule(SettleDelay),
+                    null, Timeout.InfiniteTimeSpan, executeOnlyOnce: false);
+
+                if (Arm())
+                {
+                    _known = ReadRules(_key!);
+                }
+                else
+                {
+                    Schedule(RetryDelay);
+                }
             }
         }
 
         public void Stop()
         {
+            lock (_sync)
+            {
+                if (_isStarted)
+                {
+                    _isStarted = false;
+                    _wait?.Unregister(null);
+                    _settle?.Dispose();
+                    _key?.Dispose();
+                    _wait = null;
+                    _settle = null;
+                    _key = null;
+                    _known = [];
+                }
+            }
+
             // Events are not tracked while stopped, so the next scan must rebuild the baseline.
             ResetBaseline();
+        }
 
-            if (!_isStarted || _watcher == null)
+        private void Schedule(TimeSpan delay)
+        {
+            lock (_sync)
             {
-                return;
-            }
-
-            try
-            {
-                _watcher.EventArrived -= OnFirewallRuleChangeEvent;
-                _watcher.Stop();
-                _watcher.Dispose();
-            }
-            catch (ManagementException ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[SENTRY ERROR] Failed to stop WMI watcher: {ex.Message}");
-            }
-            finally
-            {
-                _watcher = null;
-                _isStarted = false;
+                _settle?.Change(delay, Timeout.InfiniteTimeSpan);
             }
         }
 
-        private void OnFirewallRuleChangeEvent(object sender, EventArrivedEventArgs e)
+        // A notification fires once, so it is armed again before each read: a later change signals again.
+        // A policy reset can delete the key, so a failed attempt opens it again.
+        private bool Arm()
         {
-            try
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                // Release unmanaged COM handles immediately
-                using var newEvent = e.NewEvent;
-                var eventClass = newEvent.ClassPath.ClassName;
+                try
+                {
+                    _key ??= Registry.LocalMachine.OpenSubKey(RulesKey);
+                    if (_key != null && RegNotifyChangeKeyValue(_key.Handle, false,
+                        RegNotifyChangeLastSet | RegNotifyThreadAgnostic, _signal.SafeWaitHandle, true) == 0)
+                    {
+                        return true;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+                {
+                    Debug.WriteLine($"[SENTRY ERROR] Failed to watch the firewall rules: {ex.Message}");
+                }
 
-                using var targetInstance = (ManagementBaseObject)newEvent["TargetInstance"];
+                _key?.Dispose();
+                _key = null;
+            }
 
-                string ruleName = targetInstance["InstanceID"]?.ToString() ?? string.Empty;
-                string grouping = targetInstance["DisplayGroup"]?.ToString() ?? string.Empty;
+            return false;
+        }
 
-                if (string.IsNullOrEmpty(ruleName) || IsMfwRule(grouping))
+        private void ReadChanges()
+        {
+            bool changed = false;
+
+            lock (_sync)
+            {
+                if (!_isStarted)
                 {
                     return;
                 }
 
-                ChangeType type = eventClass switch
+                try
                 {
-                    "__InstanceCreationEvent" => ChangeType.New,
-                    "__InstanceModificationEvent" => ChangeType.Modified,
-                    "__InstanceDeletionEvent" => ChangeType.Deleted,
-                    _ => ChangeType.Modified
-                };
+                    if (!Arm())
+                    {
+                        Schedule(RetryDelay);
+                        return;
+                    }
 
-                _pendingChanges.Enqueue((ruleName, type));
+                    var current = ReadRules(_key!);
+                    foreach (var change in FindChanges(_known, current))
+                    {
+                        _pendingChanges.Enqueue(change);
+                        changed = true;
+                    }
+                    _known = current;
+                }
+                catch (IOException ex)
+                {
+                    // The key was deleted while it was read.
+                    Debug.WriteLine($"[SENTRY ERROR] Failed to read the firewall rules: {ex.Message}");
+                    Schedule(RetryDelay);
+                }
+            }
+
+            if (changed)
+            {
                 RuleSetChanged?.Invoke();
             }
-            catch (Exception ex)
+        }
+
+        private static Dictionary<string, KnownRule> ReadRules(RegistryKey key)
+        {
+            var rules = new Dictionary<string, KnownRule>(StringComparer.OrdinalIgnoreCase);
+            foreach (string id in key.GetValueNames())
             {
-                System.Diagnostics.Debug.WriteLine($"[SENTRY ERROR] Failed to parse WMI event: {ex.Message}");
+                if (key.GetValue(id) is string text)
+                {
+                    rules[id] = ParseRule(text);
+                }
             }
+            return rules;
+        }
+
+        // Format: v2.33|Action=Allow|Active=TRUE|...|Name=Display name|EmbedCtxt=Group|
+        internal static KnownRule ParseRule(string text)
+        {
+            string name = string.Empty;
+            string group = string.Empty;
+            foreach (var range in text.AsSpan().Split('|'))
+            {
+                var field = text.AsSpan()[range];
+                if (field.StartsWith("Name=", StringComparison.Ordinal))
+                {
+                    name = field[5..].ToString();
+                }
+                else if (field.StartsWith("EmbedCtxt=", StringComparison.Ordinal))
+                {
+                    group = field[10..].ToString();
+                }
+            }
+            return new KnownRule(name, group, text.GetHashCode());
+        }
+
+        internal static List<(string Name, ChangeType Type)> FindChanges(
+            Dictionary<string, KnownRule> previous,
+            Dictionary<string, KnownRule> current)
+        {
+            var changes = new List<(string Name, ChangeType Type)>();
+
+            foreach (var (id, rule) in current)
+            {
+                bool existed = previous.TryGetValue(id, out var old);
+                if ((existed && old == rule) || rule.Name.Length == 0 || IsMfwRule(rule.Group))
+                {
+                    continue;
+                }
+
+                if (existed && old.Name != rule.Name)
+                {
+                    AddRemoval(old);
+                    existed = false;
+                }
+
+                changes.Add((rule.Name, existed ? ChangeType.Modified : ChangeType.New));
+            }
+
+            foreach (var (id, rule) in previous)
+            {
+                if (!current.ContainsKey(id))
+                {
+                    AddRemoval(rule);
+                }
+            }
+
+            return changes;
+
+            // Rules can share a name, and the audit list holds one entry per name.
+            void AddRemoval(KnownRule rule)
+            {
+                if (rule.Name.Length > 0 && !IsMfwRule(rule.Group) &&
+                    !current.Values.Any(other => other.Name == rule.Name && !IsMfwRule(other.Group)))
+                {
+                    changes.Add((rule.Name, ChangeType.Deleted));
+                }
+            }
+        }
+
+        // The firewall API resolves names such as "@FirewallAPI.dll,-29257", but a deleted rule can no longer be read there.
+        private static string ResolveName(string name)
+        {
+            if (!name.StartsWith('@'))
+            {
+                return name;
+            }
+
+            var buffer = new char[1024];
+            return SHLoadIndirectString(name, buffer, buffer.Length, IntPtr.Zero) == 0
+                ? new string(buffer, 0, Array.IndexOf(buffer, '\0'))
+                : name;
         }
 
         public List<FirewallRuleChange> CheckForChanges(IProgress<int>? progress = null, CancellationToken token = default)
         {
             var changes = new List<FirewallRuleChange>();
             // Baseline load: fetch all rules
-            // Afterwards, ONLY process the specific rules caught by WMI event queue 
+            // Afterwards, ONLY process the specific rules reported by the registry watcher 
             if (_isFirstScan)
             {
                 changes = PerformFullBaselineScan(progress, token);
@@ -159,7 +305,7 @@ namespace MinimalFirewall
                     changes.Add(new FirewallRuleChange
                     {
                         Type = ChangeType.Deleted,
-                        Rule = new AdvancedRuleViewModel { Name = changeEvent.Name }
+                        Rule = new AdvancedRuleViewModel { Name = ResolveName(changeEvent.Name) }
                     });
                     continue;
                 }
@@ -172,7 +318,7 @@ namespace MinimalFirewall
                 }
                 catch (FileNotFoundException)
                 {
-                    // Race condition (WMI report change, COM says doesn't exist)
+                    // Race condition (the rule was deleted after the change was reported)
                 }
                 catch (Exception ex)
                 {
