@@ -31,6 +31,7 @@ namespace MinimalFirewall
 
         public List<WildcardRule> GetRules()
         {
+            if (FirewallRuntime.UsesService) LoadRules();
             _lock.EnterReadLock();
             try
             {
@@ -186,6 +187,7 @@ namespace MinimalFirewall
 
         private void SaveRules()
         {
+            if (FirewallRuntime.IsInitialized) FirewallRuntime.EnsurePolicyWriter();
             try
             {
                 string json = JsonSerializer.Serialize(_rules, WildcardRuleJsonContext.Default.ListWildcardRule);

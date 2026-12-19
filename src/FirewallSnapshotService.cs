@@ -41,6 +41,7 @@ namespace MinimalFirewall
 
         public void SaveSnapshot(IEnumerable<string> ruleNames)
         {
+            if (FirewallRuntime.IsInitialized && !FirewallRuntime.IsPolicyOwner) return;
             if (ruleNames == null)
             {
                 return;
@@ -64,6 +65,7 @@ namespace MinimalFirewall
 
         public void DeleteSnapshot()
         {
+            if (FirewallRuntime.IsInitialized && !FirewallRuntime.IsPolicyOwner) return;
             lock (_fileLock)
             {
                 try

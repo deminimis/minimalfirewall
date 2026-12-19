@@ -32,7 +32,7 @@ namespace MinimalFirewall
 
 
         // Settings file > window position
-        private readonly string _layoutSettingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "notifier_layout.json");
+        private readonly string _layoutSettingsPath = ConfigPathManager.GetConfigPath("notifier_layout.json");
         private bool _fittingLayout;
         private bool _grewToDetails;
         private bool _isDarkMode;

@@ -40,6 +40,7 @@ namespace MinimalFirewall
 
         public void Start()
         {
+            if (!FirewallRuntime.IsPolicyOwner) return;
             if (_isStarted)
             {
                 return;
@@ -128,11 +129,16 @@ namespace MinimalFirewall
         }
 
         public List<FirewallRuleChange> CheckForChanges(IProgress<int>? progress = null, CancellationToken token = default)
+            => CheckForChanges(out _, progress, token);
+
+        // isBaseline reports a full scan, whose result replaces the known rule list instead of updating it.
+        public List<FirewallRuleChange> CheckForChanges(out bool isBaseline, IProgress<int>? progress = null, CancellationToken token = default)
         {
             var changes = new List<FirewallRuleChange>();
+            isBaseline = _isFirstScan;
             // Baseline load: fetch all rules
-            // Afterwards, ONLY process the specific rules caught by WMI event queue 
-            if (_isFirstScan)
+            // Afterwards, ONLY process the specific rules caught by WMI event queue
+            if (isBaseline)
             {
                 changes = PerformFullBaselineScan(progress, token);
                 _isFirstScan = false;

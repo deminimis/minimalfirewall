@@ -273,6 +273,7 @@ namespace MinimalFirewall
             AdvancedRuleViewModel updatedRule,
             out string errorMessage)
                 {
+                    FirewallRuntime.EnsurePolicyWriter();
                     errorMessage = string.Empty;
 
                     if (originalRule == null || updatedRule == null)
@@ -552,6 +553,7 @@ namespace MinimalFirewall
             AdvancedRuleViewModel selectedRule,
             out string errorMessage)
                 {
+                    FirewallRuntime.EnsurePolicyWriter();
                     errorMessage = string.Empty;
 
                     if (selectedRule == null)
@@ -825,6 +827,7 @@ namespace MinimalFirewall
 
         public static void DeleteAllRulesForApplication(string appPath)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             ApplicationDeletionPlan plan =
                 BuildApplicationDeletionPlan(appPath);
 
@@ -970,6 +973,7 @@ namespace MinimalFirewall
             Directions directions,
             string action)
                 {
+                    FirewallRuntime.EnsurePolicyWriter();
                     ApplicationReplacementPlan plan =
                         BuildApplicationReplacementPlan(
                             appPath,
@@ -1325,6 +1329,7 @@ namespace MinimalFirewall
         private static void CreateRuleFromSnapshot(
             FirewallRuleSnapshot snapshot)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             Type? ruleType = Type.GetTypeFromProgID("HNetCfg.FWRule");
             if (ruleType == null)
             {
@@ -1501,6 +1506,7 @@ namespace MinimalFirewall
 
         public static void SetDefaultOutboundAction(NET_FW_ACTION_ action)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             INetFwPolicy2? firewallPolicy = null;
 
             try
@@ -1717,6 +1723,7 @@ namespace MinimalFirewall
 
         private static List<string> ExecuteDeleteAndReturnNames(Func<INetFwRule2, bool> predicate)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             var rulesToRemove = GetRuleNamesAndRelease(predicate);
             DeleteRulesByName(rulesToRemove);
             return rulesToRemove;
@@ -1736,6 +1743,7 @@ namespace MinimalFirewall
 
         public static List<string> DeleteRulesByPath(List<string> appPaths)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (appPaths.Count == 0)
             {
                 return [];
@@ -1751,6 +1759,7 @@ namespace MinimalFirewall
 
         public static List<string> DeleteRulesByServiceName(string serviceName)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (string.IsNullOrEmpty(serviceName))
             {
                 return [];
@@ -1761,6 +1770,7 @@ namespace MinimalFirewall
 
         public static List<string> DeleteConflictingServiceRules(string serviceName, NET_FW_ACTION_ newAction, NET_FW_RULE_DIRECTION_ newDirection)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (string.IsNullOrEmpty(serviceName))
             {
                 return [];
@@ -1779,6 +1789,7 @@ namespace MinimalFirewall
 
         public static List<string> DeleteUwpRules(List<string> packageFamilyNames)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (packageFamilyNames.Count == 0)
             {
                 return [];
@@ -1799,6 +1810,7 @@ namespace MinimalFirewall
 
         public static void DeleteRulesByName(List<string> ruleNames)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (ruleNames == null || ruleNames.Count == 0)
             {
                 return;
@@ -2049,6 +2061,7 @@ namespace MinimalFirewall
             IReadOnlyCollection<FirewallRuleSnapshot> requestedSnapshots,
             string operation)
                 {
+                    FirewallRuntime.EnsurePolicyWriter();
                     if (requestedSnapshots.Count == 0)
                     {
                         return;
@@ -2480,6 +2493,7 @@ namespace MinimalFirewall
         private static void RemoveExactRulesTransactionally(
     ApplicationReplacementPlan validatedPlan)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             RemoveSnapshotsTransactionally(
                 validatedPlan.ExistingRules,
                 "ApplicationReplacement");
@@ -2508,6 +2522,7 @@ namespace MinimalFirewall
 
         public static bool RuleAlreadyExists(INetFwRule2 candidate)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             FirewallRuleSnapshot candidateSnapshot =
                 CreateRuleSnapshot(candidate);
 
@@ -2578,6 +2593,7 @@ namespace MinimalFirewall
 
         public static void CreateRule(INetFwRule2 rule, bool requireExactRule = false)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             INetFwPolicy2? firewallPolicy = null;
             INetFwRules? rulesCollection = null;
 
@@ -2684,6 +2700,7 @@ namespace MinimalFirewall
 
         public static int DeleteExactDuplicatefirewallRules()
         {
+            FirewallRuntime.EnsurePolicyWriter();
             List<FirewallRuleSnapshot> snapshots =
                 GetAllRulesMapped(CreateRuleSnapshot)
                     .Where(IsMinimalFirewallRule)
@@ -2758,6 +2775,7 @@ namespace MinimalFirewall
             string newRemoteAddresses,
             out string errorMessage)
                 {
+                    FirewallRuntime.EnsurePolicyWriter();
                     errorMessage = string.Empty;
 
                     if (originalRule == null)
@@ -2900,6 +2918,7 @@ namespace MinimalFirewall
 
         public static List<string> DeleteRulesByDescription(string description)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (string.IsNullOrEmpty(description))
             {
                 return [];
@@ -2910,6 +2929,7 @@ namespace MinimalFirewall
 
         public static List<string> DeleteRulesByGroup(string groupName)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (string.IsNullOrEmpty(groupName))
             {
                 return [];
@@ -2920,6 +2940,7 @@ namespace MinimalFirewall
 
         public static void DeleteallFirewallRules()
         {
+            FirewallRuntime.EnsurePolicyWriter();
             var rulesToRemove = GetRuleNamesAndRelease(rule =>
                 !string.IsNullOrEmpty(rule.Grouping) &&
                 (rule.Grouping.EndsWith(MFWConstants.firewallRulesuffix) ||
@@ -2942,6 +2963,7 @@ namespace MinimalFirewall
             string callerName,
             out string errorMessage)
                 {
+                    FirewallRuntime.EnsurePolicyWriter();
                     errorMessage = string.Empty;
 
                     if (originalRule == null)

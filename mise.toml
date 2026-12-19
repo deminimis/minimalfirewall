@@ -24,17 +24,25 @@ description = "Publish the production single-file MinimalFirewall.exe to artifac
 run = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/msbuild.ps1 src/MinimalFirewall.csproj /restore /t:Publish /p:Configuration=Release /p:Platform=x64 /p:PublishDir=../artifacts/publish/ /p:DebugType=none /verbosity:minimal"
 
 [tasks.install-local]
-description = "Replace the winget-installed MinimalFirewall.exe with artifacts/publish (keeps the original as MinimalFirewall.exe.old)"
+description = "Update the local WinGet executable and the background service if installed"
 depends = ["publish"]
 shell = "powershell.exe -NoProfile -Command"
 run = '''
 $ErrorActionPreference = 'Stop'
 $dir = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter 'Deminimis.MinimalFirewall_*' | Select-Object -First 1
 if (!$dir) { throw 'No winget installation of Minimal Firewall was found.' }
-if (Get-Process MinimalFirewall -ErrorAction SilentlyContinue) { throw 'Minimal Firewall is running. Exit it from the tray menu first.' }
 $target = Join-Path $dir.FullName 'MinimalFirewall.exe'
+$service = Get-CimInstance Win32_Service -Filter "Name='MinimalFirewallService'"
+$uis = Get-Process MinimalFirewall -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $service.ProcessId }
+if ($uis) { throw 'Close Minimal Firewall from the tray in each open session, then retry.' }
+$published = (Resolve-Path 'artifacts/publish/MinimalFirewall.exe').Path
+if ($service) {
+    $arguments = @('--install-service', ('"' + $dir.FullName + '"'))
+    $installer = Start-Process -FilePath $published -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+    if ($installer.ExitCode -ne 0) { throw "Service update did not complete (exit code $($installer.ExitCode))." }
+}
 # Keep the first backup so repeated installs never overwrite the original winget build.
-if ((Test-Path $target) -and !(Test-Path "$target.old")) { Move-Item $target "$target.old" }
-Copy-Item 'artifacts/publish/MinimalFirewall.exe' $target
+if ((Test-Path -LiteralPath $target) -and !(Test-Path -LiteralPath "$target.old")) { Copy-Item -LiteralPath $target -Destination "$target.old" }
+Copy-Item -LiteralPath $published -Destination $target -Force
 Write-Host "Installed to $target (original kept as MinimalFirewall.exe.old)."
 '''

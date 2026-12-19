@@ -1,0 +1,25 @@
+name: Performance capture checks
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/Measure-FirewallResources.ps1'
+      - 'tests/PerformanceChecks/**'
+      - '.github/workflows/performance-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Windows PowerShell capture
+        shell: powershell
+        run: ./tests/PerformanceChecks/Run.ps1
+      - name: Check PowerShell 7 capture
+        shell: pwsh
+        run: ./tests/PerformanceChecks/Run.ps1

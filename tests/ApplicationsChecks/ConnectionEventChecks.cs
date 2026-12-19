@@ -154,7 +154,7 @@ internal static class ConnectionEventChecks
             // Replay with fresh pending and snooze state, without starting the Security watcher.
             using var listener = new FirewallEventListenerService(data, wildcardRules, () => true, log.Add, settings, null!);
             listener.PendingConnectionDetected += notifications.Add;
-            var processEvent = processEventMethod.CreateDelegate<Func<string, int?, Task>>(listener);
+            var processEvent = processEventMethod.CreateDelegate<Func<string, int?, DateTime, Task>>(listener);
             await processEvent($"""
                 <Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
                   <System><EventID>5157</EventID></System>
@@ -170,7 +170,7 @@ internal static class ConnectionEventChecks
                     <Data Name="ServiceName">{service}</Data>
                   </EventData>
                 </Event>
-                """, null);
+                """, null, DateTime.UtcNow);
 
             if (notifications.Count != (shouldNotify ? 1 : 0) ||
                 log.Any(message => message.StartsWith("[FATAL ERROR", StringComparison.Ordinal)))

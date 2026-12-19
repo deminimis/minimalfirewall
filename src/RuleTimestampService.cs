@@ -143,6 +143,7 @@ namespace MinimalFirewall
 
         public void Flush()
         {
+            if (FirewallRuntime.IsInitialized && !FirewallRuntime.IsPolicyOwner) return;
             lock (_lock)
             {
                 if (!_dirty)

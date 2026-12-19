@@ -22,7 +22,7 @@ namespace MinimalFirewall
         private FirewallActionsService _actionsService = null!;
         private BackgroundFirewallTaskService _backgroundTaskService = null!;
         private BindingSource _bindingSource = null!;
-        private readonly string _layoutSettingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dashboard_layout.json");
+        private readonly string _layoutSettingsPath = ConfigPathManager.GetConfigPath("dashboard_layout.json");
 
         public DashboardControl()
         {
