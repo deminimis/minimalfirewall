@@ -36,14 +36,7 @@ body:
         ## Proposed Implementation
         Explain your suggested approach and how it would benefit users.
 
-  - type: textarea
-    id: solution
-    attributes:
-      label: Proposed Solution
-      description: Describe the expected functionality or user experience.
-      placeholder: Explain how you envision this feature working.
-    validations:
-      required: true
+
 
   - type: markdown
     attributes:
