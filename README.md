@@ -127,7 +127,7 @@ Minimal Firewall is a **Windows Forms** application written in **C#** on the **.
     
 - **Connection Alerting:** It listens for Event ID `5157` ("The Windows Filtering Platform has blocked a connection") in the Windows Security event log. This is a native, efficient way to detect blocked connection attempts without a custom driver.
     
-- **Auditing:** It uses a `ManagementEventWatcher` (WMI) to monitor for real-time changes to the `MSFT_NetFirewallRule` class, allowing it to detect when other processes modify the firewall ruleset. It maintains a complete local cache to accurately track rule history and changes.
+- **Auditing:** It watches the registry key where Windows stores the local firewall rules (`RegNotifyChangeKeyValue`), allowing it to detect when other processes modify the firewall ruleset without polling. It maintains a complete local cache to accurately track rule history and changes.
     
 - **Live Traffic:** The live connection monitor uses the `GetExtendedTcpTable` function from `iphlpapi.dll` to retrieve a list of active TCP connections and their associated Process IDs.
 
