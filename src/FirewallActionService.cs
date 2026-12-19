@@ -462,6 +462,10 @@ namespace MinimalFirewall
                         $"{appPath}: {directionText} replaced with {action}.");
                 }
 
+        // System is the Windows kernel, not a file. Only Block is accepted: Allow would open every kernel service.
+        internal static bool BlocksSystem(string appPath, string action) =>
+            PathResolver.IsSystemApplication(appPath) && action.StartsWith("Block", StringComparison.OrdinalIgnoreCase);
+
         public void ApplyApplicationRuleChange(List<string> appPaths, string action, string? wildcardSourcePath = null, string? autoAllowedPublisher = null, string remoteAddresses = "*")
         {
             if (appPaths == null) return;
@@ -477,14 +481,16 @@ namespace MinimalFirewall
 
             foreach (var appPath in normalizedAppPaths)
             {
-                if (!File.Exists(appPath) && !appPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) && !appPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase))
+                bool blocksSystem = BlocksSystem(appPath, action);
+                if (!blocksSystem && !File.Exists(appPath) && !appPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) && !appPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase))
                 {
                     activityLogger.LogDebug($"[Validation] Skipped creating rule for non-existent path: {appPath}");
                     continue;
                 }
 
                 var rulesToRemove = new List<string>();
-                if (string.IsNullOrEmpty(wildcardSourcePath))
+                // Windows ships its own System rules, such as file sharing. Keep them: Block overrides them anyway.
+                if (string.IsNullOrEmpty(wildcardSourcePath) && !blocksSystem)
                 {
                     if (action.Contains("Inbound") || action.Contains("(All)"))
                     {

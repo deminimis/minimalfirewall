@@ -35,6 +35,17 @@ internal static class PopupChecks
                 "The System decision must not offer to widen the address pair to the local subnet.");
             Capture(system, "notification-system-icmpv6.png", Path.Combine(Environment.CurrentDirectory, "artifacts", "applications"));
         }
+        using (var system = new NotifierForm(new PendingConnectionViewModel
+        {
+            AppPath = "System", Direction = "Outgoing", Protocol = "6", ProcessId = "4", RemoteAddress = "192.0.2.1", RemotePort = "445"
+        }, true))
+        {
+            system.Show();
+            ValidateLayout(system);
+            Check(NotifierForm.BuildConnectionDetails(system.PendingConnection!).Any(d => d.Label == "Warning" && d.Value.Contains("all its outgoing connections")),
+                "A System popup must say what Block stops.");
+            Capture(system, "notification-system-warning.png", Path.Combine(Environment.CurrentDirectory, "artifacts", "applications"));
+        }
         foreach (bool dark in new[] { false, true })
         {
             using var real = new NotifierForm(sample, dark);
