@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Management;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
@@ -17,7 +16,7 @@ internal sealed class ServiceWildcardMonitor : IDisposable
         SingleReader = true,
         FullMode = BoundedChannelFullMode.Wait
     });
-    private ManagementEventWatcher? _watcher;
+    private ProcessStartTrace? _watcher;
     private Task? _worker;
     private int _rescan;
     private int _disposed;
@@ -36,9 +35,8 @@ internal sealed class ServiceWildcardMonitor : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (_worker != null) return;
-        var watcher = new ManagementEventWatcher(new WqlEventQuery("SELECT * FROM Win32_ProcessStartTrace"));
+        var watcher = new ProcessStartTrace(ProcessStarted, Report);
         _watcher = watcher;
-        watcher.EventArrived += ProcessStarted;
         CancellationToken stop = _stop.Token;
         _worker = Task.Run(() => RunAsync(stop));
         try { watcher.Start(); Refresh(); }
@@ -63,17 +61,11 @@ internal sealed class ServiceWildcardMonitor : IDisposable
         catch (Exception ex) { Report(ex); }
     }
 
-    private void ProcessStarted(object sender, EventArrivedEventArgs args)
+    private void ProcessStarted(int processId)
     {
-        try
-        {
-            using var item = args.NewEvent;
-            int processId = Convert.ToInt32(item["ProcessID"]);
-            if (processId > 0 && !_pending.Writer.TryWrite(processId)
-                && Interlocked.Exchange(ref _rescan, 1) == 0)
-                Report(new InvalidOperationException("The process-start queue is full; current processes will be rescanned."));
-        }
-        catch (Exception ex) { Report(ex); }
+        if (processId > 0 && !_pending.Writer.TryWrite(processId)
+            && Interlocked.Exchange(ref _rescan, 1) == 0)
+            Report(new InvalidOperationException("The process-start queue is full; current processes will be rescanned."));
     }
 
     private async Task RunAsync(CancellationToken stop)
@@ -133,19 +125,7 @@ internal sealed class ServiceWildcardMonitor : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _stop.Cancel();
         _pending.Writer.TryComplete();
-        var watcher = _watcher;
-        if (watcher != null)
-        {
-            watcher.EventArrived -= ProcessStarted;
-            var stopped = Task.Run(() =>
-            {
-                try { watcher.Stop(); }
-                catch (Exception ex) { Report(ex); }
-                finally { watcher.Dispose(); }
-            });
-            if (!stopped.Wait(TimeSpan.FromSeconds(2)))
-                Report(new TimeoutException("Stopping the process-start watcher exceeded two seconds."));
-        }
+        _watcher?.Dispose();
         if (_worker != null && !_worker.Wait(TimeSpan.FromSeconds(2)))
             Report(new TimeoutException("Draining the process-start monitor exceeded two seconds."));
         _stop.Dispose();

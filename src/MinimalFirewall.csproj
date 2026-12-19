@@ -38,6 +38,11 @@
 	</ItemGroup>
 
 	<ItemGroup>
+		<!-- Returns unused heap memory to Windows sooner; the app and its service stay open all day. -->
+		<RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
+	</ItemGroup>
+
+	<ItemGroup>
 		<EmbeddedResource Include="logo.ico" />
 		<EmbeddedResource Include="logo.png" />
 	</ItemGroup>
