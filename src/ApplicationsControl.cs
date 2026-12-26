@@ -722,7 +722,7 @@ public sealed class ApplicationsControl : UserControl
         _bothAction.Enabled = hasApplication;
         _editSelectedRule.Enabled = hasRule;
         _deleteSelectedRule.Enabled = hasRule;
-        _deleteAllApplicationRules.Enabled = hasApplication;
+        _deleteAllApplicationRules.Enabled = hasApplication && !IsWsl(SelectedApplication!);
         _createDestinationRule.Enabled = hasApplication && SelectedAttempt?.CanCreateServiceHostDestinationRule == true;
         _searchOnline.Enabled = hasApplication;
         _virusTotal.Enabled =
@@ -845,7 +845,7 @@ public sealed class ApplicationsControl : UserControl
 
         // Linux programs seen through OpenSnitch are filtered there. A Windows .exe stored on the WSL file
         // system also has a \\wsl.localhost path but stays a Windows Firewall application.
-        if (entry.Attempts.Any(a => a.IsWsl) || entry.Rules.Any(r => r.IsWsl))
+        if (IsWsl(entry))
         {
             string? message = null;
             if (!directions.HasFlag(Directions.Outgoing))
