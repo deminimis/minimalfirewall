@@ -129,9 +129,9 @@ namespace MinimalFirewall
             _rulesLoaded = true;
         }
 
-        public WslOpenSnitchBridge? WslBridge { get; set; }
+        public WslBridges? WslBridges { get; set; }
 
-        // Replaces the WSL rows after the bridge reported a rule change.
+        // Replaces the WSL rows after a bridge reported a rule change.
         public void MergeWslRules()
         {
             // Otherwise WSL rows alone would make unloaded lists look loaded (the bridge reports its
@@ -141,11 +141,11 @@ namespace MinimalFirewall
             ApplicationRules = [.. ApplicationRules.Where(r => !r.IsWsl), .. GetWslRules()];
         }
 
-        private IEnumerable<AggregatedRuleViewModel> GetWslRules()
-        {
-            var bridge = WslBridge;
-            if (bridge == null) return [];
+        private IEnumerable<AggregatedRuleViewModel> GetWslRules() =>
+            WslBridges?.All.SelectMany(GetWslRules) ?? [];
 
+        private static IEnumerable<AggregatedRuleViewModel> GetWslRules(WslOpenSnitchBridge bridge)
+        {
             return bridge.GetRules().Select(r =>
             {
                 bool isPath = r.Operand == "process.path";
@@ -172,6 +172,7 @@ namespace MinimalFirewall
                     Description = isPath ? $"OpenSnitch rule {r.Name}" : $"OpenSnitch rule {r.Name}: {r.Operand} {r.Data}",
                     Attributes = $"WSL ({bridge.Distro})",
                     WslRuleName = r.Name,
+                    WslDistro = bridge.Distro,
                 };
             });
         }
@@ -735,7 +736,7 @@ namespace MinimalFirewall
                 FirewallActionsService.ParseActionString(action, out Actions wslAction, out Directions wslDirection);
                 if (wslDirection.HasFlag(Directions.Outgoing))
                 {
-                    WslBridge?.SetAction(item.WslRuleName, wslAction == Actions.Allow);
+                    WslBridges?.Find(item.WslDistro)?.SetAction(item.WslRuleName, wslAction == Actions.Allow);
                 }
                 return;
             }
@@ -815,7 +816,7 @@ namespace MinimalFirewall
         // OpenSnitch rules live in WSL: delete them through the bridge, not Windows Firewall.
         public void DeleteWslRule(AggregatedRuleViewModel rule)
         {
-            WslBridge?.Delete(rule.WslRuleName);
+            WslBridges?.Find(rule.WslDistro)?.Delete(rule.WslRuleName);
             AllAggregatedRules.RemoveAll(r => r == rule);
         }
 

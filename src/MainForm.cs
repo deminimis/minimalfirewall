@@ -39,8 +39,10 @@ namespace MinimalFirewall
         private IconService _iconService = null!;
         private PublisherWhitelistService _whitelistService = null!;
         private BackgroundFirewallTaskService _backgroundTaskService = null!;
-        private WslOpenSnitchBridge _wslBridge = null!;
-        private bool _wslSetupRetried;
+        private WslBridges _wslBridges = null!;
+        private readonly HashSet<string> _wslSetupRetried = [];
+        private readonly Queue<(string Distro, WslSetupStep Step)> _wslSetupSteps = [];
+        private bool _wslSetupVisible;
         private MainViewModel _mainViewModel = null!;
         private readonly Queue<PendingConnectionViewModel> _popupQueue = [];
         private volatile bool _isPopupVisible = false;
@@ -186,11 +188,11 @@ namespace MinimalFirewall
 
             settingsControl1.Initialize(_appSettings, _startupService, _whitelistService, _actionsService, _activityLogger, _mainViewModel, appImageList, "Version " + Assembly.GetExecutingAssembly().GetName()?.Version?.ToString(3));
 
-            _wslBridge = new WslOpenSnitchBridge(msg => _activityLogger.LogDebug(msg));
-            _wslBridge.ConnectionAsked += _mainViewModel.AddWslPendingConnection;
-            _mainViewModel.WslBridge = _wslBridge;
+            _wslBridges = new WslBridges(msg => _activityLogger.LogDebug(msg));
+            _wslBridges.ConnectionAsked += _mainViewModel.AddWslPendingConnection;
+            _mainViewModel.WslBridges = _wslBridges;
             // Deferred so a change made from the Rules tab finishes before the list is rebuilt.
-            _wslBridge.RulesChanged += () =>
+            _wslBridges.RulesChanged += () =>
             {
                 if (IsHandleCreated && !IsDisposed) BeginInvoke(() =>
                 {
@@ -199,31 +201,57 @@ namespace MinimalFirewall
                     applicationsControl1.RefreshApplications();
                 });
             };
-            _wslBridge.Failed += step => SafeInvoke(() => ShowWslSetupStep(step));
-            _wslBridge.Connected += () => SafeInvoke(() =>
+            _wslBridges.Failed += (distro, step) => SafeInvoke(() =>
             {
-                if (!_wslSetupRetried) return;
-                _wslSetupRetried = false;
-                BeginInvoke(() => MessageBox.Show(this, "WSL filtering is active. While Lockdown Mode is on, new Linux programs now ask before they connect.",
+                _wslSetupSteps.Enqueue((distro, step));
+                // Several distros can fail at once: one dialog at a time.
+                if (!_wslSetupVisible) BeginInvoke(ShowWslSetupSteps);
+            });
+            _wslBridges.Connected += distro => SafeInvoke(() =>
+            {
+                if (!_wslSetupRetried.Remove(distro)) return;
+                BeginInvoke(() => MessageBox.Show(this, $"WSL filtering is active in {distro}. While Lockdown Mode is on, new Linux programs now ask before they connect.",
                     "Filter WSL programs", MessageBoxButtons.OK, MessageBoxIcon.Information));
             });
-            if (_appSettings.WslOpenSnitchEnabled) _wslBridge.Start();
+            if (_appSettings.WslOpenSnitchEnabled) _wslBridges.Start(_appSettings.WslIgnoredDistros);
+        }
+
+        private void ShowWslSetupSteps()
+        {
+            if (_wslSetupVisible) return;
+            _wslSetupVisible = true;
+            try
+            {
+                while (_wslSetupSteps.TryDequeue(out var next))
+                {
+                    // Skip a step that was fixed or dismissed while another dialog was open.
+                    if (!_appSettings.WslOpenSnitchEnabled || _wslBridges.Find(next.Distro) is { IsRunning: true }) continue;
+                    ShowWslSetupStep(next.Distro, next.Step);
+                }
+            }
+            finally
+            {
+                _wslSetupVisible = false;
+            }
         }
 
         // Guides the user through one missing prerequisite at a time; nothing is installed without them.
-        private void ShowWslSetupStep(WslSetupStep step)
+        private void ShowWslSetupStep(string distro, WslSetupStep step)
         {
-            _wslSetupRetried = false;
+            _wslSetupRetried.Remove(distro);
+            // The queue command is too long to read in a dialog; it is one click away instead.
+            bool collapse = step.Commands.Length > 300;
             var page = new TaskDialogPage
             {
                 Caption = "Filter WSL programs",
                 Heading = step.Problem,
-                Text = step.Commands.Length > 0 ? $"{step.Instructions}\n\n{step.Commands}" : step.Instructions,
-                Footnote = "WSL programs are not filtered until this is done.",
+                Text = step.Commands.Length > 0 && !collapse ? $"{step.Instructions}\n\n{step.Commands}" : step.Instructions,
+                Footnote = distro.Length > 0 ? $"Programs in {distro} are not filtered until this is done." : "WSL programs are not filtered until this is done.",
                 Icon = TaskDialogIcon.Warning,
                 SizeToContent = true,
                 AllowCancel = true,
             };
+            if (collapse) page.Expander = new TaskDialogExpander(step.Commands) { CollapsedButtonText = "Show command", ExpandedButtonText = "Hide command" };
             if (step.Commands.Length > 0)
             {
                 var copy = new TaskDialogButton(step.RunInWsl ? "Copy command and open WSL" : "Copy command") { AllowCloseDialog = false };
@@ -232,7 +260,7 @@ namespace MinimalFirewall
                     try
                     {
                         Clipboard.SetText(step.Commands);
-                        if (step.RunInWsl) Process.Start(new ProcessStartInfo("wsl.exe", "--cd ~") { UseShellExecute = true });
+                        if (step.RunInWsl) Process.Start(new ProcessStartInfo("wsl.exe", ["-d", distro, "--cd", "~"]) { UseShellExecute = true });
                     }
                     catch (Exception ex) when (ex is ExternalException or Win32Exception)
                     {
@@ -243,12 +271,21 @@ namespace MinimalFirewall
             }
             var retry = new TaskDialogButton("Check again");
             page.Buttons.Add(retry);
+            var ignore = new TaskDialogButton($"Do not filter {distro}");
+            if (distro.Length > 0) page.Buttons.Add(ignore);
             page.Buttons.Add(TaskDialogButton.Close);
 
-            if (TaskDialog.ShowDialog(this, page) != retry) return;
-            _wslSetupRetried = true;
-            _wslBridge.Stop();
-            _wslBridge.Start();
+            var result = TaskDialog.ShowDialog(this, page);
+            if (result == ignore)
+            {
+                _appSettings.WslIgnoredDistros = [.. _appSettings.WslIgnoredDistros, distro];
+                _wslBridges.Remove(distro);
+            }
+            else if (result == retry)
+            {
+                _wslSetupRetried.Add(distro);
+                _wslBridges.Retry(_appSettings.WslIgnoredDistros);
+            }
         }
 
         private void OnQueueCountChanged(int count)
@@ -282,7 +319,7 @@ namespace MinimalFirewall
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
 
             _appSettings?.PropertyChanged -= AppSettings_PropertyChanged;
-            _wslBridge?.Dispose();
+            _wslBridges?.Dispose();
 
             _cachedArrowPen?.Dispose();
             base.OnFormClosed(e);
@@ -745,10 +782,17 @@ namespace MinimalFirewall
                 _mainViewModel?.UpdateDnsTimerInterval();
             }
 
-            if (e.PropertyName == nameof(AppSettings.WslOpenSnitchEnabled) && _wslBridge != null)
+            if (e.PropertyName == nameof(AppSettings.WslOpenSnitchEnabled) && _wslBridges != null)
             {
-                if (_appSettings.WslOpenSnitchEnabled) _wslBridge.Start();
-                else _wslBridge.Stop();
+                if (_appSettings.WslOpenSnitchEnabled)
+                {
+                    _appSettings.WslIgnoredDistros = [];
+                    _wslBridges.Start([]);
+                }
+                else
+                {
+                    _wslBridges.Stop();
+                }
             }
         }
 

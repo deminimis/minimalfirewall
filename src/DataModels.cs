@@ -108,6 +108,8 @@ public class AdvancedRuleViewModel
     public string Attributes { get; set; } = string.Empty;
     // OpenSnitch rule name; set only for WSL rules.
     public string WslRuleName { get; set; } = string.Empty;
+    // Distro that holds the OpenSnitch rule; the same rule name can exist in several distros.
+    public string WslDistro { get; set; } = string.Empty;
     public bool IsWsl => WslRuleName.Length > 0;
 
     internal bool HasDomainTag => Description?.Contains("[MFW-Domain:", StringComparison.Ordinal) == true;

@@ -39,6 +39,7 @@ namespace MinimalFirewall
         private bool _autoAllowSystemSignedApps = false;
         private bool _alertOnForeignRules = true;
         private bool _wslOpenSnitchEnabled = false;
+        private List<string> _wslIgnoredDistros = [];
         private string _searchEngine = "Google";
         private bool _filterPrograms = true;
         private bool _filterServices = true;
@@ -99,6 +100,8 @@ namespace MinimalFirewall
             get => _alertOnForeignRules; set => SetField(ref _alertOnForeignRules, value);
         }
         public bool WslOpenSnitchEnabled { get => _wslOpenSnitchEnabled; set => SetField(ref _wslOpenSnitchEnabled, value); }
+        // WSL distros the user chose not to filter; turning the WSL filter on again clears it.
+        public List<string> WslIgnoredDistros { get => _wslIgnoredDistros; set => SetField(ref _wslIgnoredDistros, value); }
         public string SearchEngine { get => _searchEngine; set => SetField(ref _searchEngine, value); }
         public bool FilterPrograms { get => _filterPrograms; set => SetField(ref _filterPrograms, value); }
         public bool FilterServices { get => _filterServices; set => SetField(ref _filterServices, value); }
