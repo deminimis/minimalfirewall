@@ -129,6 +129,7 @@ namespace MinimalFirewall
                 Row(showAppIconsSwitch),
                 Row(trafficMonitorSwitch),
                 Row(loggingSwitch),
+                Row(wslOpenSnitchSwitch),
                 Row(autoRefreshLabel1, autoRefreshTextBox, autoRefreshLabel2),
                 Row(label1, dnsRefreshNumericUpDown, themedLabel1));
 
