@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
@@ -9,7 +8,7 @@ namespace MinimalFirewall
     public class TemporaryRuleManager
     {
         private readonly string _storagePath;
-        private readonly ConcurrentDictionary<string, DateTime> _temporaryRules;
+        private Dictionary<string, DateTime> _temporaryRules;
         private readonly object _fileLock = new object();
 
         public TemporaryRuleManager() : this(ConfigPathManager.GetConfigPath("temporary_rules.json"))
@@ -22,7 +21,7 @@ namespace MinimalFirewall
             _temporaryRules = Load();
         }
 
-        private ConcurrentDictionary<string, DateTime> Load()
+        private Dictionary<string, DateTime> Load()
         {
             try
             {
@@ -32,7 +31,7 @@ namespace MinimalFirewall
                     {
                         string json = File.ReadAllText(_storagePath);
                         var rules = JsonSerializer.Deserialize(json, TempRuleJsonContext.Default.DictionaryStringDateTime);
-                        return new ConcurrentDictionary<string, DateTime>(rules ?? [], StringComparer.OrdinalIgnoreCase);
+                        return new Dictionary<string, DateTime>(rules ?? [], StringComparer.OrdinalIgnoreCase);
                     }
                 }
             }
@@ -40,72 +39,107 @@ namespace MinimalFirewall
             {
                 Debug.WriteLine($"[ERROR] Failed to load temporary rules: {ex.Message}");
             }
-            return new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+            return new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         }
 
-        private void Save(bool requirePersistence = false)
+        private void Save(Dictionary<string, DateTime> rules)
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_storagePath))!);
+            string json = JsonSerializer.Serialize(rules, TempRuleJsonContext.Default.DictionaryStringDateTime);
+            FileUtility.WriteAllTextAtomic(_storagePath, json);
+            _temporaryRules = rules;
+        }
+
+        internal void Grant(IReadOnlyList<AdvancedRuleViewModel> rules, TimeSpan duration,
+            Action<Guid, DateTime, Action> armExpiry, Action<AdvancedRuleViewModel> writeRule,
+            Action<IEnumerable<string>> deleteRules)
+        {
+            if (duration <= TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(duration));
+
+            Guid grantId = Guid.NewGuid();
+            string[] names = rules.Select(rule => rule.Name).ToArray();
             lock (_fileLock)
             {
+                DateTime expiryUtc = DateTime.UtcNow.Add(duration);
+                var pending = new Dictionary<string, DateTime>(_temporaryRules, StringComparer.OrdinalIgnoreCase);
+                foreach (string name in names)
+                    pending.Add(name, expiryUtc);
+                Save(pending);
+
+                bool writeStarted = false;
                 try
                 {
-                    // Ensure the directory exists before writing
-                    string? dir = Path.GetDirectoryName(_storagePath);
-                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    armExpiry(grantId, expiryUtc, () =>
                     {
-                        Directory.CreateDirectory(dir);
+                        foreach (var rule in rules)
+                        {
+                            if (DateTime.UtcNow >= expiryUtc)
+                                throw new InvalidOperationException("The temporary allowance expired during setup.");
+
+                            rule.Description = TemporaryFirewallRule.GetExpiryMarker(grantId);
+                            writeStarted = true;
+                            writeRule(rule);
+                        }
+
+                        if (DateTime.UtcNow >= expiryUtc)
+                            throw new InvalidOperationException("The temporary allowance expired during setup.");
+                    });
+                }
+                catch (Exception setupError)
+                {
+                    try
+                    {
+                        if (writeStarted)
+                            deleteRules(names);
+                        Remove(names);
                     }
-
-                    var rulesToSave = new Dictionary<string, DateTime>(_temporaryRules, StringComparer.OrdinalIgnoreCase);
-                    string json = JsonSerializer.Serialize(rulesToSave, TempRuleJsonContext.Default.DictionaryStringDateTime);
-                    FileUtility.WriteAllTextAtomic(_storagePath, json);
-                }
-                catch (Exception ex) when (!requirePersistence)
-                {
-                    Debug.WriteLine($"[ERROR] Failed to save temporary rules: {ex.Message}");
-                }
-            }
-        }
-
-        public void Add(string ruleName, DateTime expiryTimeUtc)
-        {
-            _temporaryRules[ruleName] = expiryTimeUtc;
-            Save();
-        }
-
-        internal void AddPersisted(string ruleName, DateTime expiryTimeUtc)
-        {
-            lock (_fileLock)
-            {
-                if (!_temporaryRules.TryAdd(ruleName, expiryTimeUtc))
-                    throw new InvalidOperationException($"Temporary rule '{ruleName}' is already tracked.");
-
-                try
-                {
-                    Save(requirePersistence: true);
-                }
-                catch
-                {
-                    _temporaryRules.TryRemove(ruleName, out _);
+                    catch (Exception cleanupError)
+                    {
+                        throw new AggregateException("Could not roll back the temporary allowance.", setupError, cleanupError);
+                    }
                     throw;
                 }
             }
         }
 
-        public void Remove(string ruleName)
+        public void Remove(string ruleName) => Remove([ruleName]);
+
+        internal void Remove(IEnumerable<string> ruleNames)
         {
-            if (_temporaryRules.TryRemove(ruleName, out _))
+            lock (_fileLock)
             {
-                Save();
+                var remaining = new Dictionary<string, DateTime>(_temporaryRules, StringComparer.OrdinalIgnoreCase);
+                foreach (string name in ruleNames)
+                    remaining.Remove(name);
+                if (remaining.Count != _temporaryRules.Count)
+                    Save(remaining);
             }
         }
 
-        public Dictionary<string, DateTime> GetExpiredRules()
+        internal void CleanupExpired(Action<string> deleteRule, Action<string, Exception> onFailure)
         {
-            var now = DateTime.UtcNow;
-            return _temporaryRules
-                .Where(kvp => kvp.Value <= now)
-                .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+            lock (_fileLock)
+            {
+                var now = DateTime.UtcNow;
+                var removed = new List<string>();
+                foreach (var (name, expiry) in _temporaryRules)
+                {
+                    if (expiry > now)
+                        continue;
+
+                    try
+                    {
+                        deleteRule(name);
+                        removed.Add(name);
+                    }
+                    catch (Exception ex)
+                    {
+                        onFailure(name, ex);
+                    }
+                }
+                Remove(removed);
+            }
         }
 
         public Dictionary<string, DateTime> GetRulesByPrefix(string prefix)
@@ -116,23 +150,23 @@ namespace MinimalFirewall
                     StringComparer.OrdinalIgnoreCase);
             }
 
-            return _temporaryRules
-                .Where(kvp =>
-                    kvp.Key.StartsWith(
-                        prefix,
-                        StringComparison.OrdinalIgnoreCase))
-                .ToDictionary(
-                    kvp => kvp.Key,
-                    kvp => kvp.Value,
-                    StringComparer.OrdinalIgnoreCase);
+            lock (_fileLock)
+            {
+                return _temporaryRules
+                    .Where(kvp => kvp.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
+            }
         }
 
         public Dictionary<string, DateTime> GetActiveRules()
         {
-            var now = DateTime.UtcNow;
-            return _temporaryRules
-                .Where(kvp => kvp.Value > now)
-                .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+            lock (_fileLock)
+            {
+                var now = DateTime.UtcNow;
+                return _temporaryRules
+                    .Where(kvp => kvp.Value > now)
+                    .ToDictionary(kvp => kvp.Key, kvp => kvp.Value, StringComparer.OrdinalIgnoreCase);
+            }
         }
     }
 

@@ -9,7 +9,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Linq;
-using System.Diagnostics;
 using System.IO;
 using System;
 using System.Drawing;
@@ -345,7 +344,10 @@ namespace MinimalFirewall
                 {
                     return;
                 }
-                _mainViewModel.DeleteWslRule(selected);
+                if (!_mainViewModel.DeleteWslRule(selected))
+                {
+                    Messenger.MessageBox("OpenSnitch is not connected, so the rule was not deleted.", "WSL rules", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
                 ApplyRulesFilters();
                 return;
             }
@@ -623,11 +625,17 @@ namespace MinimalFirewall
             if (sender is not ToolStripMenuItem menuItem || menuItem.Tag?.ToString() is not string action) return;
 
             var selected = GetSelectedRules();
+            bool inboundOnly = action.Contains("(Inbound)", StringComparison.Ordinal), wslFailed = false;
             foreach (var item in selected)
             {
-                _mainViewModel.ApplyRuleChange(item, action);
+                if (!item.IsWsl) _mainViewModel.ApplyRuleChange(item, action);
+                else if (!inboundOnly) wslFailed |= !_mainViewModel.ApplyWslRuleChange(item, action);
             }
-            if (action.Contains("(Inbound)", StringComparison.Ordinal) && selected.Any(r => r.IsWsl))
+            if (wslFailed)
+            {
+                Messenger.MessageBox("Some WSL rules were not changed. OpenSnitch is not connected, or the rule has several conditions or options that can only be edited in OpenSnitch.", "WSL rules", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            if (inboundOnly && selected.Any(r => r.IsWsl))
             {
                 Messenger.MessageBox("OpenSnitch filters outbound connections only, so the selected WSL rules were not changed.", "WSL rules", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
@@ -644,6 +652,11 @@ namespace MinimalFirewall
 
             string? appPath = rule.ApplicationName;
             openFileLocationToolStripMenuItem.Enabled = !string.IsNullOrEmpty(appPath) && (File.Exists(appPath) || appPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) || appPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase));
+
+            // These shortcuts apply to the whole target. Use Edit Rule for a domain rule's action.
+            bool canApplyTargetAction = !GetSelectedRules().Any(r => r.HasDomainTag);
+            allowToolStripMenuItem.Enabled = canApplyTargetAction;
+            blockToolStripMenuItem.Enabled = canApplyTargetAction;
 
             var firstUnderlyingRule = rule.UnderlyingRules.FirstOrDefault();
             bool isEditableType = rule.Type == RuleType.Program || rule.Type == RuleType.Service || rule.Type == RuleType.Advanced;
@@ -815,7 +828,7 @@ namespace MinimalFirewall
                     if (!string.IsNullOrEmpty(appPath) && (File.Exists(appPath) || appPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) || appPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase)))
                     {
                         string safePath = appPath.Trim('\"');
-                        Process.Start("explorer.exe", $"/select, \"{safePath}\"");
+                        ProcessHelper.ShowInExplorer(safePath);
                     }
                     else
                     {

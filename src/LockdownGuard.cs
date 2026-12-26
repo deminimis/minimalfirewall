@@ -28,7 +28,6 @@ namespace MinimalFirewall
         private readonly List<(RegistryKey Key, AutoResetEvent Signal, RegisteredWaitHandle Wait)> _watches = [];
         private readonly Queue<DateTime> _recentRestores = new();
         private readonly System.Threading.Timer _debounce;
-        private bool[] _enabledBaseline = [];
         private bool _locked;
         private bool _gaveUp;
         private bool _disposed;
@@ -130,8 +129,7 @@ namespace MinimalFirewall
             }
         }
 
-        // Call before Minimal Firewall changes the lockdown state itself, so its own change
-        // is never mistaken for an outside one.
+        // Suspend monitoring during a toggle and resume it once the profile state is settled.
         public void Expect(bool locked)
         {
             lock (_sync)
@@ -139,10 +137,6 @@ namespace MinimalFirewall
                 _locked = locked;
                 _gaveUp = false;
                 _recentRestores.Clear();
-                if (locked)
-                {
-                    _enabledBaseline = ReadEnabledProfiles();
-                }
             }
         }
 
@@ -171,27 +165,6 @@ namespace MinimalFirewall
             Restored?.Invoke(message);
         }
 
-        private static bool[] ReadEnabledProfiles()
-        {
-            INetFwPolicy2? policy = null;
-            try
-            {
-                policy = FirewallRuleService.GetLocalPolicy();
-                return [.. Profiles.Select(p => policy.FirewallEnabled[p.Type])];
-            }
-            catch (Exception ex) when (ex is COMException or InvalidOperationException)
-            {
-                return [];
-            }
-            finally
-            {
-                if (policy != null)
-                {
-                    Marshal.ReleaseComObject(policy);
-                }
-            }
-        }
-
         private void Check()
         {
             string? message = null;
@@ -209,19 +182,12 @@ namespace MinimalFirewall
                 {
                     policy = FirewallRuleService.GetLocalPolicy();
 
-                    var drifted = Enumerable.Range(0, Profiles.Length)
-                        .Where(i =>
-                        {
-                            var type = Profiles[i].Type;
-                            bool shouldBeEnabled =
-                                i < _enabledBaseline.Length &&
-                                _enabledBaseline[i];
+                    bool NeedsRestore(NET_FW_PROFILE_TYPE2_ type) =>
+                        !policy.FirewallEnabled[type] ||
+                        policy.DefaultOutboundAction[type] != NET_FW_ACTION_.NET_FW_ACTION_BLOCK;
 
-                            return
-                                policy.DefaultOutboundAction[type] !=
-                                    NET_FW_ACTION_.NET_FW_ACTION_BLOCK ||
-                                (shouldBeEnabled && !policy.FirewallEnabled[type]);
-                        })
+                    var drifted = Profiles
+                        .Where(profile => NeedsRestore(profile.Type))
                         .ToList();
 
                     if (drifted.Count == 0)
@@ -239,7 +205,7 @@ namespace MinimalFirewall
 
                     string names = string.Join(
                         ", ",
-                        drifted.Select(i => Profiles[i].Name));
+                        drifted.Select(profile => profile.Name));
 
                     if (_recentRestores.Count >= MaxRestoresPerMinute - 1)
                     {
@@ -255,32 +221,14 @@ namespace MinimalFirewall
                     }
                     else
                     {
-                        foreach (int i in drifted)
+                        foreach (var profile in drifted)
                         {
-                            var type = Profiles[i].Type;
-
-                            if (i < _enabledBaseline.Length &&
-                                _enabledBaseline[i])
-                            {
-                                policy.FirewallEnabled[type] = true;
-                            }
-
-                            policy.DefaultOutboundAction[type] =
+                            policy.DefaultOutboundAction[profile.Type] =
                                 NET_FW_ACTION_.NET_FW_ACTION_BLOCK;
+                            policy.FirewallEnabled[profile.Type] = true;
                         }
 
-                        var failed = drifted.Where(i =>
-                        {
-                            var type = Profiles[i].Type;
-                            bool shouldBeEnabled =
-                                i < _enabledBaseline.Length &&
-                                _enabledBaseline[i];
-
-                            return
-                                policy.DefaultOutboundAction[type] !=
-                                    NET_FW_ACTION_.NET_FW_ACTION_BLOCK ||
-                                (shouldBeEnabled && !policy.FirewallEnabled[type]);
-                        }).ToList();
+                        var failed = drifted.Where(profile => NeedsRestore(profile.Type)).ToList();
 
                         if (failed.Count > 0)
                         {
@@ -288,7 +236,7 @@ namespace MinimalFirewall
 
                             string failedNames = string.Join(
                                 ", ",
-                                failed.Select(i => Profiles[i].Name));
+                                failed.Select(profile => profile.Name));
 
                             message =
                                 "Secure Profile could not restore the firewall profile " +

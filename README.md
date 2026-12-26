@@ -16,11 +16,13 @@ or install with <b>Winget</b> (<i>may be a version behind while waiting to be ap
 </br>
 
 #### Prerequisites
-If you don't have .NET 10 installed, you can download the desktop runtime from Microsoft [here](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (the .NET Desktop Runtime x64), or via Winget: `winget install Microsoft.DotNet.DesktopRuntime.10`
+Install the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) that matches your build: x64 for the standard download, or Arm64 for a native ARM64 build. The runtime is also available via Winget: `winget install Microsoft.DotNet.DesktopRuntime.10`.
 
 ## User Guide
 
 The program is designed to be intuitive. For a concise user guide, see the [wiki](https://github.com/deminimis/minimalfirewall/wiki/Minimal-Firewall-User-Guide).
+
+If Windows Update stalls or an app can't connect in Lockdown Mode, check **Applications → Reported blocked attempts (session)** even if you saw no popup. See [Troubleshoot a blocked connection](docs/applications-view.md#troubleshoot-a-blocked-connection) to find the Windows rule or filter that blocked it.
 
 ## Core Features
 
@@ -103,11 +105,11 @@ Minimal Firewall offers a secure and integrated approach by managing the native 
 
 4. **Can I filter programs running inside WSL?**
 
-   - Windows Firewall cannot see processes inside a WSL 2 virtual machine, so allowing WSL allows every Linux program. Minimal Firewall can instead act as the user interface for [OpenSnitch](https://github.com/evilsocket/opensnitch) running in your default WSL distro. Minimal Firewall does not install OpenSnitch, but guides you through each missing step; see the [setup guide](docs/wsl-opensnitch.md).
+   - Windows Firewall cannot see processes inside a WSL 2 virtual machine, so allowing WSL allows every Linux program. Minimal Firewall can instead act as the user interface for [OpenSnitch](https://github.com/evilsocket/opensnitch) running in each WSL distro. Minimal Firewall does not install OpenSnitch, but guides you through each missing step; see the [setup guide](docs/wsl-opensnitch.md).
 
-     Then enable "Filter WSL programs (OpenSnitch)" in Settings. If a prerequisite is missing, Minimal Firewall says which one. Wildcard rules work too, with folders such as `\\wsl.localhost\Ubuntu\home\me\*`; their protocol, remote port and remote address limits are checked for each connection. While Lockdown Mode is on, each new Linux program that connects out then appears in the normal popup and dashboard list; while it is off, programs without a saved Block rule connect without a prompt; Allow and Block save an OpenSnitch rule in `/etc/opensnitchd/rules`. Nothing listens on a Windows port: the bridge talks to Minimal Firewall through `wsl.exe`. While the setting is on, the WSL VM stays running. When Minimal Firewall is closed, OpenSnitch applies its own `DefaultAction` (allow by default). Anyone with root inside the distro can stop OpenSnitch, so this is not a security boundary.
+     Then enable "Filter WSL programs (OpenSnitch)" in Settings. If a prerequisite is missing, Minimal Firewall says which one. Wildcard rules work too, with folders such as `\\wsl.localhost\Ubuntu\home\me\*`; their protocol, remote port and remote address limits are checked for each connection. While Lockdown Mode is on, a new Linux program that connects out appears in the normal popup and dashboard list, one at a time per distro (see the [limits](docs/wsl-opensnitch.md#limits)); while it is off, programs without a saved Block rule connect without a prompt; Allow and Block save an OpenSnitch rule in `/etc/opensnitchd/rules`. Nothing listens on a Windows port: the bridge talks to Minimal Firewall through `wsl.exe`. While the setting is on, the filtered distros stay running. When Minimal Firewall is closed, OpenSnitch applies its own `DefaultAction` (allow by default). Anyone with root inside the distro can stop OpenSnitch, so this is not a security boundary.
 
-     Only the default distro is bridged. All WSL 2 distros run in one virtual machine and share its network, so OpenSnitch in the default distro also sees connections from other running distros but cannot identify their programs; with the default `InterceptUnknown: false` those connections are allowed without a prompt. Run `opensnitchd` in one distro only, because a second daemon cannot take the same NFQUEUE.
+     Every WSL 2 distro can be filtered. They share one network, so each needs its own OpenSnitch limited to its own programs; Minimal Firewall gives the command for it. A distro you choose not to filter connects without a prompt.
 
 ## Security by Default
 
@@ -172,6 +174,8 @@ mise run build
 
 This installs the .NET 10 SDK and builds Release/x64. The task finds Visual Studio MSBuild on PATH or through `vswhere`. Full-framework MSBuild is required to generate the Windows Firewall COM reference; `dotnet build` cannot perform that step.
 
+To publish a native Windows ARM64 build, run `mise run publish-arm64`. The single-file executable is written to `artifacts/publish-arm64/MinimalFirewall.exe` and requires the ARM64 .NET 10 Desktop Runtime.
+
 #### Step 1: Clone this repo
 * When you open up Visual Studio, click clone the repo if you haven't already.
 
@@ -190,7 +194,7 @@ _____
 * In Solution Explorer, expand the MinimalFirewall project, then expand Dependencies > COM. You should see NetFwTypeLib. If it has a yellow warning icon, right-click it and select "Remove". Then, right-click on Dependencies and select Add COM Reference....In the list, find and check the box for "NetFwTypeLib". 
 
 #### Step 5: Build
-* Set configuration manager to x64, and build. 
+* In Configuration Manager, select x64 or ARM64 and build.
 
 
 

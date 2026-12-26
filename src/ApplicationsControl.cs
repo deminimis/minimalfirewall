@@ -27,6 +27,7 @@ public sealed class ApplicationsControl : UserControl
     private readonly ThemedDataGridView _applications = CreateGrid();
     private readonly ThemedDataGridView _rules = CreateGrid();
     private readonly ThemedDataGridView _attempts = CreateGrid();
+    private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 300 };
 
     private readonly TextBox _identity = new()
     {
@@ -104,6 +105,11 @@ public sealed class ApplicationsControl : UserControl
     };
     private readonly ThemedButton _searchOnline = new() { Text = "Search &online", AutoSize = true };
     private readonly ThemedButton _virusTotal = new() { Text = "Check on &VirusTotal", AutoSize = true };
+    private readonly ThemedButton _createDestinationRule = new()
+    {
+        Text = "Create &destination rule…",
+        AutoSize = true
+    };
     private bool _selectedFileExists;
 
     private MainViewModel _viewModel = null!;
@@ -111,6 +117,8 @@ public sealed class ApplicationsControl : UserControl
     private IconService _icons = null!;
     private FirewallActionsService _actionsService = null!;
     private BackgroundFirewallTaskService _backgroundTaskService = null!;
+    private List<AdvancedRuleViewModel>? _indexedRules;
+    private List<ApplicationEntry>? _applicationIndex;
     private bool _updating;
     private bool _busy;
     private bool _hashing;
@@ -215,7 +223,10 @@ public sealed class ApplicationsControl : UserControl
             ("ProtocolDisplay", "Protocol", 80),
             ("RemoteAddress", "Remote address", 150),
             ("RemotePort", "Remote port", 100),
-            ("ServiceName", "Service", 140));
+            ("ServiceName", "Service", 140),
+            ("FilterOrigin", "Filter origin", 220),
+            ("InterfaceIndex", "Interface index", 110),
+            ("FilterId", "Filter runtime ID", 120));
 
         var details = new ThemedTabControl
         {
@@ -233,7 +244,12 @@ public sealed class ApplicationsControl : UserControl
         };
 
         rulesPage.Controls.Add(_rules);
-        attemptsPage.Controls.Add(_attempts);
+        var attemptsLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+        attemptsLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        attemptsLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        attemptsLayout.Controls.Add(_attempts, 0, 0);
+        attemptsLayout.Controls.Add(_createDestinationRule, 0, 1);
+        attemptsPage.Controls.Add(attemptsLayout);
         details.TabPages.AddRange([rulesPage, attemptsPage]);
 
         var identity = new TableLayoutPanel
@@ -342,7 +358,19 @@ public sealed class ApplicationsControl : UserControl
         _virusTotal.AccessibleName =
             "Check the selected application hash on VirusTotal";
 
-        _search.TextChanged += (_, _) => RefreshApplications();
+        _refreshTimer.Tick += (_, _) =>
+        {
+            _refreshTimer.Stop();
+            if (Visible)
+            {
+                RefreshApplications();
+            }
+        };
+        _search.TextChanged += (_, _) =>
+        {
+            _refreshTimer.Stop();
+            _refreshTimer.Start();
+        };
         _filter.SelectedIndexChanged += (_, _) => RefreshApplications();
         _rules.CellDoubleClick += Rules_CellDoubleClick;
         _rules.KeyDown += Rules_KeyDown;
@@ -357,6 +385,8 @@ public sealed class ApplicationsControl : UserControl
         };
 
         _rules.SelectionChanged += (_, _) => UpdateActions();
+        _attempts.SelectionChanged += (_, _) => UpdateActions();
+        _createDestinationRule.Click += async (_, _) => await CreateDestinationRuleAsync();
 
         _replaceOutboundAllow.Click += async (_, _) =>
             await ReplaceApplicationRulesAsync(
@@ -414,6 +444,11 @@ public sealed class ApplicationsControl : UserControl
     FirewallActionsService actionsService,
     BackgroundFirewallTaskService backgroundTaskService)
     {
+        if (_viewModel != null)
+        {
+            _viewModel.ReportedBlockedAttempts.CollectionChanged -= AttemptsChanged;
+        }
+
         _viewModel = viewModel;
         _settings = settings;
         _icons = icons;
@@ -422,7 +457,7 @@ public sealed class ApplicationsControl : UserControl
 
         InitializeColumnSettings(settings);
 
-        _viewModel.ReportedBlockedAttempts.CollectionChanged -= AttemptsChanged;
+        _applicationIndex = null;
         _viewModel.ReportedBlockedAttempts.CollectionChanged += AttemptsChanged;
 
         RefreshApplications();
@@ -430,21 +465,26 @@ public sealed class ApplicationsControl : UserControl
 
     public void RefreshApplications()
     {
-        if (_viewModel == null || IsDisposed)
+        if (_viewModel == null || IsDisposed || Disposing)
         {
             return;
         }
 
+        _refreshTimer.Stop();
         _applications.Columns["Icon"]!.Visible =
             DataGridViewHelper.IsIconColumnVisible(_settings, _settings.ApplicationsColumns, "Icon");
 
-        var entries = ApplicationEntry.Build(
-                _viewModel.ApplicationRules,
-                _viewModel.ReportedBlockedAttempts)
-            .Where(entry =>
-                entry.Matches(
-                    _search.Text.Trim(),
-                    _filter.SelectedIndex))
+        var rules = _viewModel.ApplicationRules;
+        if (_applicationIndex == null || !ReferenceEquals(_indexedRules, rules))
+        {
+            _applicationIndex = ApplicationEntry.Build(rules, _viewModel.ReportedBlockedAttempts);
+            _indexedRules = rules;
+        }
+
+        string search = _search.Text.Trim();
+        int filter = _filter.SelectedIndex;
+        var entries = _applicationIndex
+            .Where(entry => entry.Matches(search, filter))
             .ToList();
 
         DisplayApplications(entries);
@@ -587,6 +627,9 @@ public sealed class ApplicationsControl : UserControl
         _rules.CurrentRow?.DataBoundItem
             as AdvancedRuleViewModel;
 
+    private PendingConnectionViewModel? SelectedAttempt =>
+        _attempts.CurrentRow?.DataBoundItem as PendingConnectionViewModel;
+
     private void ShowDetails()
     {
         var entry = SelectedApplication;
@@ -653,15 +696,19 @@ public sealed class ApplicationsControl : UserControl
             }
         }
 
-        _attempts.DataSource =
-    new BindingList<PendingConnectionViewModel>(
-        entry?.Attempts
-            .OrderByDescending(attempt =>
-                attempt.ObservedAt)
-            .ToList() ?? []);
+        var selectedAttempt = SelectedAttempt;
+        var attempts = entry?.Attempts.OrderByDescending(attempt => attempt.ObservedAt).ToList() ?? [];
+        _attempts.DataSource = new BindingList<PendingConnectionViewModel>(attempts);
+        int attemptIndex = selectedAttempt == null ? -1 : attempts.IndexOf(selectedAttempt);
+        if (attemptIndex >= 0)
+        {
+            _attempts.CurrentCell = FirstVisibleCell(_attempts.Rows[attemptIndex]);
+        }
         // Checked once per selection: rules can target executables that no longer exist.
         _selectedFileExists = entry != null && File.Exists(entry.AppPath);
     }
+
+    private static bool IsWsl(ApplicationEntry entry) => entry.Attempts.Any(a => a.IsWsl) || entry.Rules.Any(r => r.IsWsl);
 
     private void UpdateActions()
     {
@@ -676,6 +723,7 @@ public sealed class ApplicationsControl : UserControl
         _editSelectedRule.Enabled = hasRule;
         _deleteSelectedRule.Enabled = hasRule;
         _deleteAllApplicationRules.Enabled = hasApplication;
+        _createDestinationRule.Enabled = hasApplication && SelectedAttempt?.CanCreateServiceHostDestinationRule == true;
         _searchOnline.Enabled = hasApplication;
         _virusTotal.Enabled =
             hasApplication &&
@@ -804,8 +852,8 @@ public sealed class ApplicationsControl : UserControl
             {
                 message = "OpenSnitch filters outbound connections only. Choose outbound or both directions.";
             }
-            else if (_viewModel?.WslBridge?.ToLinuxPath(entry.AppPath) is not { } linuxPath
-                || !_viewModel.WslBridge.SetProgramAction(linuxPath, action == "Allow"))
+            else if (_viewModel?.WslBridges?.ForPath(entry.AppPath) is not { } bridge
+                || !bridge.SetProgramAction(bridge.ToLinuxPath(entry.AppPath)!, action == "Allow"))
             {
                 message = "WSL filtering is not running, so the OpenSnitch rule was not changed. Turn on \"Filter WSL programs (OpenSnitch)\" in Settings.";
             }
@@ -1221,6 +1269,32 @@ public sealed class ApplicationsControl : UserControl
             "Rule edit stopped");
     }
 
+    private async Task CreateDestinationRuleAsync()
+    {
+        if (_busy || SelectedAttempt is not { CanCreateServiceHostDestinationRule: true } attempt)
+        {
+            return;
+        }
+
+        using var dialog = new CreateAdvancedRuleForm(_actionsService, attempt, _settings);
+        if (dialog.ShowDialog(FindForm()) != DialogResult.OK || dialog.RuleVm is not { } rule)
+        {
+            return;
+        }
+
+        await QueueMutationAndRefreshAsync(
+            () => _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.CreateAdvancedRule,
+                new CreateAdvancedRulePayload
+                {
+                    ViewModel = rule,
+                    InterfaceTypes = rule.InterfaceTypes,
+                    RequireExactRule = true
+                },
+                $"Creating firewall rule '{rule.Name}'...")),
+            "The destination rule was not created.",
+            "Rule creation stopped");
+    }
+
     private void AttemptsChanged(
     object? sender,
     NotifyCollectionChangedEventArgs e)
@@ -1253,19 +1327,24 @@ public sealed class ApplicationsControl : UserControl
             return;
         }
 
-        // Do not rebuild all application rows while the Applications tab is hidden.
+        _applicationIndex = null;
+        // Starting an already enabled timer leaves its deadline in place, so a stream
+        // of observations is batched without waiting for it to go quiet.
         if (Visible)
         {
-            RefreshApplications();
+            _refreshTimer.Start();
         }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && _viewModel != null)
+        if (disposing)
         {
-            _viewModel.ReportedBlockedAttempts.CollectionChanged -=
-                AttemptsChanged;
+            _refreshTimer.Dispose();
+            if (_viewModel != null)
+            {
+                _viewModel.ReportedBlockedAttempts.CollectionChanged -= AttemptsChanged;
+            }
         }
 
         base.Dispose(disposing);

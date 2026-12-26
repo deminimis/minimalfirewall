@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Net;
@@ -696,7 +695,7 @@ namespace MinimalFirewall
 
                 try
                 {
-                    Process.Start("explorer.exe", $"/select, \"{connection.ProcessPath}\"");
+                    ProcessHelper.ShowInExplorer(connection.ProcessPath);
                 }
                 catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
                 {

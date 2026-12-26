@@ -23,6 +23,10 @@ run = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/msbuild.p
 description = "Publish the production single-file MinimalFirewall.exe to artifacts/publish"
 run = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/msbuild.ps1 src/MinimalFirewall.csproj /restore /t:Publish /p:Configuration=Release /p:Platform=x64 /p:PublishDir=../artifacts/publish/ /p:DebugType=none /verbosity:minimal"
 
+[tasks.publish-arm64]
+description = "Publish the Windows ARM64 single-file MinimalFirewall.exe to artifacts/publish-arm64"
+run = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/msbuild.ps1 src/MinimalFirewall.csproj /restore /t:Publish /p:Configuration=Release /p:Platform=ARM64 /p:PublishDir=../artifacts/publish-arm64/ /p:DebugType=none /verbosity:minimal"
+
 [tasks.install-local]
 description = "Replace the winget-installed MinimalFirewall.exe with artifacts/publish (keeps the original as MinimalFirewall.exe.old)"
 depends = ["publish"]

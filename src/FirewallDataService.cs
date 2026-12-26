@@ -25,11 +25,26 @@ namespace MinimalFirewall
         private readonly UwpService _uwpService = uwpService;
         private readonly RuleTimestampService _ruleTimestampService = ruleTimestampService;
         private readonly SlidingCache _localCache = new();
+        private readonly object _eventRulesLock = new();
+        private readonly Func<Task<List<AdvancedRuleViewModel>>>? _loadEventRules;
+        private Task<EventRuleIndex>? _eventRulesRefresh;
+        private long _eventRulesGeneration;
+        private long _eventRulesRefreshGeneration;
         private const string ServicesCacheKey = "ServicesList";
         private const string AllFirewallRulesCacheKey = "AllFirewallRulesList";
         private const string AggregatedRulesCacheKey = "AggregatedRulesList";
         private const string EventMatchRulesCacheKey = "EventMatchRulesList";
         private static readonly char[] _separators = [',', ' '];
+
+        private sealed record AggregatedRuleSnapshot(
+            List<AdvancedRuleViewModel> Source, List<AggregatedRuleViewModel> Rules);
+
+        internal FirewallDataService(WildcardRuleService wildcardRuleService,
+            Func<Task<List<AdvancedRuleViewModel>>> loadEventRules)
+            : this(null!, wildcardRuleService, null!, null!)
+        {
+            _loadEventRules = loadEventRules;
+        }
 
         public void ClearAggregatedRulesCache()
         {
@@ -40,7 +55,11 @@ namespace MinimalFirewall
         {
             _localCache.Remove(AllFirewallRulesCacheKey);
             _localCache.Remove(AggregatedRulesCacheKey);
-            _localCache.Remove(EventMatchRulesCacheKey);
+            lock (_eventRulesLock)
+            {
+                _localCache.Remove(EventMatchRulesCacheKey);
+                _eventRulesGeneration++;
+            }
         }
 
         public List<ServiceViewModel> GetCachedServicesWithExePaths()
@@ -134,27 +153,71 @@ namespace MinimalFirewall
             return result;
         }
 
-        private async Task<List<AdvancedRuleViewModel>>
-             GetEventMatchRulesAsync()
+        private async Task<EventRuleIndex> LoadEventRuleIndexAsync()
         {
-            if (_localCache.TryGetValue(
-                    EventMatchRulesCacheKey,
-                    out List<AdvancedRuleViewModel>? cached) &&
-                cached != null)
+            var rules = await (_loadEventRules?.Invoke() ?? FetchAllFirewallRulesAsync(CancellationToken.None))
+                .ConfigureAwait(false);
+            return new EventRuleIndex(rules);
+        }
+
+        private async Task<EventRuleIndex> GetEventMatchRulesAsync()
+        {
+            while (true)
             {
-                return cached;
+                Task<EventRuleIndex> refresh;
+                long refreshGeneration;
+                lock (_eventRulesLock)
+                {
+                    if (_localCache.TryGetValue(EventMatchRulesCacheKey, out EventRuleIndex? cached) &&
+                        cached != null)
+                    {
+                        return cached;
+                    }
+
+                    // Let an invalidated scan finish before starting its replacement.
+                    if (_eventRulesRefresh == null)
+                    {
+                        _eventRulesRefreshGeneration = _eventRulesGeneration;
+                        _eventRulesRefresh = LoadEventRuleIndexAsync();
+                    }
+                    refresh = _eventRulesRefresh;
+                    refreshGeneration = _eventRulesRefreshGeneration;
+                }
+
+                EventRuleIndex rules;
+                try
+                {
+                    rules = await refresh;
+                }
+                catch
+                {
+                    lock (_eventRulesLock)
+                    {
+                        if (_eventRulesRefresh == refresh)
+                        {
+                            _eventRulesRefresh = null;
+                        }
+                        if (refreshGeneration != _eventRulesGeneration)
+                        {
+                            continue;
+                        }
+                    }
+                    throw;
+                }
+
+                lock (_eventRulesLock)
+                {
+                    if (_eventRulesRefresh == refresh)
+                    {
+                        _eventRulesRefresh = null;
+                        if (refreshGeneration == _eventRulesGeneration)
+                        {
+                            _localCache.Set(EventMatchRulesCacheKey, rules, TimeSpan.FromSeconds(15));
+                            return rules;
+                        }
+                    }
+                }
             }
-
-            List<AdvancedRuleViewModel> rules =
-                await FetchAllFirewallRulesAsync(
-                    CancellationToken.None);
-
-            _localCache.Set(
-                EventMatchRulesCacheKey,
-                rules,
-                TimeSpan.FromSeconds(15));
-
-            return rules;
         }
 
         private static string NormalizeRuleKey(string? value)
@@ -184,15 +247,18 @@ namespace MinimalFirewall
                 .ToUpperInvariant();
         }
 
-        public async Task<List<AggregatedRuleViewModel>> GetAggregatedRulesAsync(CancellationToken token, IProgress<int>? progress = null)
+        public async Task<List<AggregatedRuleViewModel>> GetAggregatedRulesAsync(
+            CancellationToken token, IProgress<int>? progress = null, List<AdvancedRuleViewModel>? allFirewallRules = null)
         {
-            if (_localCache.TryGetValue(AggregatedRulesCacheKey, out List<AggregatedRuleViewModel>? cachedRules) && cachedRules != null)
+            if (_localCache.TryGetValue(AggregatedRulesCacheKey,
+                    out AggregatedRuleSnapshot? cached) && cached != null &&
+                (allFirewallRules == null || ReferenceEquals(cached.Source, allFirewallRules)))
             {
                 progress?.Report(100);
-                return cachedRules;
+                return cached.Rules;
             }
 
-            var allFirewallRules = await GetAllFirewallRulesAsync(token);
+            allFirewallRules ??= await GetAllFirewallRulesAsync(token);
             if (token.IsCancellationRequested)
             {
                 return [];
@@ -207,19 +273,21 @@ namespace MinimalFirewall
                     return [];
                 }
 
-                var groupedByGroupingAndProtocol = allFirewallRules
-    .Where(r => r.IsEnabled)
-    .GroupBy(r => (
-        Grouping: NormalizeRuleKey(r.Grouping),
-        ApplicationName: NormalizeRulePathKey(r.ApplicationName),
-        ServiceName: NormalizeRuleKey(r.ServiceName),
-        r.Protocol))
-    .ToList();
+                // Keep each domain rule separate so its domains, ports and addresses stay together.
+                var ruleGroups = allFirewallRules
+                    .Where(r => r.IsEnabled)
+                    .GroupBy(r => (
+                        Grouping: NormalizeRuleKey(r.Grouping),
+                        ApplicationName: NormalizeRulePathKey(r.ApplicationName),
+                        ServiceName: NormalizeRuleKey(r.ServiceName),
+                        r.Protocol,
+                        DomainRule: r.HasDomainTag ? r : null))
+                    .ToList();
 
                 var aggRules = new List<AggregatedRuleViewModel>();
                 int processedCount = 0;
 
-                foreach (var group in groupedByGroupingAndProtocol)
+                foreach (var group in ruleGroups)
                 {
                     if (token.IsCancellationRequested)
                     {
@@ -322,7 +390,8 @@ namespace MinimalFirewall
                 return [];
             }
 
-            _localCache.Set(AggregatedRulesCacheKey, aggregatedRules, TimeSpan.FromMinutes(5));
+            _localCache.Set(AggregatedRulesCacheKey,
+                new AggregatedRuleSnapshot(allFirewallRules, aggregatedRules), TimeSpan.FromMinutes(5));
 
             return aggregatedRules;
         }
@@ -474,19 +543,14 @@ namespace MinimalFirewall
             HashSet<string>? eventServices = GetEventServices(
                 pending.ServiceName);
 
-            List<AdvancedRuleViewModel> rules =
-                 await GetEventMatchRulesAsync();        
+            var ruleIndex = await GetEventMatchRulesAsync();
 
             bool foundAllow = false;
             int? activeProfiles = null;
 
-            foreach (AdvancedRuleViewModel rule in rules)
+            foreach (AdvancedRuleViewModel rule in ruleIndex.GetCandidates(eventApp, eventServices))
             {
-                if (!RuleTargetMatches(
-                        rule,
-                        eventApp,
-                        eventServices) ||
-                    !rule.IsEnabled ||
+                if (!rule.IsEnabled ||
                     !rule.Direction.HasFlag(eventDirection) ||
                     !ProtocolMatches(rule.Protocol, eventProtocol) ||
                     !RuleRestrictionsCoverEvent(
@@ -582,42 +646,107 @@ namespace MinimalFirewall
             return services.Count == 0 ? null : services;
         }
 
-        private static bool RuleTargetMatches(
-            AdvancedRuleViewModel rule,
-            string eventApp,
-            HashSet<string>? eventServices)
+        private sealed class EventRuleIndex
         {
-            bool ruleHasApp =
-                !string.IsNullOrWhiteSpace(rule.ApplicationName) &&
-                rule.ApplicationName != "*";
+            private readonly List<AdvancedRuleViewModel> _rules;
+            private readonly Dictionary<string, Dictionary<string, List<int>>> _byExecutable =
+                new(StringComparer.OrdinalIgnoreCase);
 
-            bool ruleHasService =
-                !string.IsNullOrWhiteSpace(rule.ServiceName) &&
-                rule.ServiceName != "*";
-
-            if (!ruleHasApp && !ruleHasService)
+            public EventRuleIndex(List<AdvancedRuleViewModel> rules)
             {
-                return false;
+                _rules = rules;
+                for (int index = 0; index < rules.Count; index++)
+                {
+                    var rule = rules[index];
+                    string executable = TargetKey(rule.ApplicationName);
+                    string service = TargetKey(rule.ServiceName);
+                    if (executable.Length == 0 && service.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    if (!_byExecutable.TryGetValue(executable, out var byService))
+                    {
+                        byService = new(StringComparer.OrdinalIgnoreCase);
+                        _byExecutable.Add(executable, byService);
+                    }
+                    if (!byService.TryGetValue(service, out var bucket))
+                    {
+                        bucket = [];
+                        byService.Add(service, bucket);
+                    }
+                    bucket.Add(index);
+                }
             }
 
-            if (ruleHasApp &&
-                (string.IsNullOrEmpty(eventApp) ||
-                 !string.Equals(
-                     rule.ApplicationName,
-                     eventApp,
-                     StringComparison.OrdinalIgnoreCase)))
+            private static string TargetKey(string? target) =>
+                string.IsNullOrWhiteSpace(target) || target == "*" ? string.Empty : target;
+
+            public IEnumerable<AdvancedRuleViewModel> GetCandidates(string executable, HashSet<string>? services)
             {
-                return false;
+                using var buckets = GetBuckets(executable, services).GetEnumerator();
+                if (!buckets.MoveNext())
+                {
+                    yield break;
+                }
+
+                var first = buckets.Current;
+                IEnumerable<int> candidates = first;
+                if (buckets.MoveNext())
+                {
+                    // Preserve firewall enumeration order when targets overlap.
+                    var combined = new List<int>(first);
+                    do
+                    {
+                        combined.AddRange(buckets.Current);
+                    } while (buckets.MoveNext());
+                    combined.Sort();
+                    candidates = combined;
+                }
+
+                foreach (int index in candidates)
+                {
+                    yield return _rules[index];
+                }
             }
 
-            if (ruleHasService &&
-                (eventServices == null ||
-                 !eventServices.Contains(rule.ServiceName)))
+            private IEnumerable<List<int>> GetBuckets(string executable, HashSet<string>? services)
             {
-                return false;
+                if (executable.Length != 0)
+                {
+                    foreach (var bucket in GetServiceBuckets(executable, services))
+                    {
+                        yield return bucket;
+                    }
+                }
+                // An empty executable key holds service-only rules.
+                foreach (var bucket in GetServiceBuckets(string.Empty, services))
+                {
+                    yield return bucket;
+                }
             }
 
-            return true;
+            private IEnumerable<List<int>> GetServiceBuckets(string executable, HashSet<string>? services)
+            {
+                if (!_byExecutable.TryGetValue(executable, out var byService))
+                {
+                    yield break;
+                }
+                if (byService.TryGetValue(string.Empty, out var executableOnly))
+                {
+                    yield return executableOnly;
+                }
+                if (services != null)
+                {
+                    foreach (string service in services)
+                    {
+                        if (byService.TryGetValue(service, out var bucket))
+                        {
+                            yield return bucket;
+                        }
+                    }
+                }
+            }
         }
 
         // False when a limit cannot be checked against the connection, so the user is asked instead.
@@ -691,6 +820,13 @@ namespace MinimalFirewall
             AdvancedRuleViewModel rule,
             int eventProtocol)
         {
+            // This event context does not identify a package SID.
+            if (!string.IsNullOrWhiteSpace(rule.LocalAppPackageId) ||
+                FirewallPackageScope.IsTagged(rule.Description))
+            {
+                return false;
+            }
+
             if (!string.IsNullOrWhiteSpace(rule.InterfaceTypes) &&
                 !rule.InterfaceTypes.Equals(
                     "All",
@@ -761,8 +897,7 @@ namespace MinimalFirewall
                 return false;
             }
 
-            return eventPortNumber >= range.Begin &&
-                   eventPortNumber <= range.End;
+            return range.Contains(eventPortNumber);
         }
 
         internal static bool CoversProfiles(
@@ -1001,6 +1136,7 @@ namespace MinimalFirewall
                 Status = rule.Action == NET_FW_ACTION_.NET_FW_ACTION_ALLOW ? "Allow" : "Block",
                 Direction = (Directions)rule.Direction,
                 ApplicationName = appName == "*" ? "*" : PathResolver.NormalizePath(appName),
+                LocalAppPackageId = FirewallPackageScope.Read(rule),
                 LocalPorts = GetStr(rule.LocalPorts, "*"),
                 RemotePorts = GetStr(rule.RemotePorts, "*"),
                 Protocol = (int)rawProtocol,

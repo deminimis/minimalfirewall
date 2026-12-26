@@ -5,9 +5,9 @@ using System.Xml;
 using System.Collections.Concurrent;
 using MinimalFirewall.TypedObjects;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System;
@@ -17,6 +17,8 @@ namespace MinimalFirewall
     public partial class FirewallEventListenerService : IDisposable
     {
         private const int BlockedConnectionEventId = 5157;
+        private const int EventQueueCapacity = 512;
+        private const int EventWorkerCount = 4;
         private const string SecurityLogName = "Security";
         private const string WfpAuditSubcategoryGuid = "{0CCE9226-69AE-11D9-BED3-505054503030}";
 
@@ -41,13 +43,39 @@ namespace MinimalFirewall
 
         private readonly ConcurrentDictionary<string, DateTime> _snoozedApps = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, DateTime> _ignoredApps = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentDictionary<string, bool> _pendingNotifications = new(StringComparer.OrdinalIgnoreCase);
 
         private EventLogWatcher? _eventWatcher;
+        private volatile ProcessingSession _processingSession = new();
         private readonly string _currentAssemblyName;
+
+        internal sealed class ProcessingSession
+        {
+            internal readonly Channel<BlockedEvent> Events = Channel.CreateBounded<BlockedEvent>(
+                new BoundedChannelOptions(EventQueueCapacity) { FullMode = BoundedChannelFullMode.Wait });
+            internal readonly ConcurrentDictionary<string, PendingNotification> PendingNotifications = new(StringComparer.OrdinalIgnoreCase);
+            internal readonly ConcurrentDictionary<uint, Lazy<string>> ServiceLookups = new();
+            internal volatile bool IsStopped;
+
+            internal void Stop()
+            {
+                IsStopped = true;
+                Events.Writer.TryComplete();
+            }
+        }
+
+        internal sealed class PendingNotification
+        {
+            internal volatile bool IsPublished;
+        }
+
+        internal sealed record BlockedEvent(Dictionary<string, string> Fields, int? RawDirectionCode)
+        {
+            internal string this[string name] => Fields.TryGetValue(name, out string? value) ? value : string.Empty;
+        }
 
         public FirewallActionsService? ActionsService { get; set; }
         public event Action<PendingConnectionViewModel>? PendingConnectionDetected;
+        internal event Action<PendingConnectionViewModel>? BlockedConnectionReported;
 
         public FirewallEventListenerService(
             FirewallDataService dataService,
@@ -69,27 +97,28 @@ namespace MinimalFirewall
 
         public void Start()
         {
-            if (_eventWatcher != null)
+            if (_eventWatcher?.Enabled == true)
             {
-                if (!_eventWatcher.Enabled)
-                {
-                    _eventWatcher.Enabled = true;
-                    _logAction("[EventListener] Event watcher re-enabled.");
-                }
                 return;
             }
 
-
+            var session = _processingSession;
             try
             {
                 var query = new EventLogQuery(SecurityLogName, PathType.LogName, $"*[System[(EventID={BlockedConnectionEventId})]]");
                 _eventWatcher = new EventLogWatcher(query);
                 _eventWatcher.EventRecordWritten += OnEventRecordWritten;
+                for (int i = 0; i < EventWorkerCount; i++)
+                {
+                    _ = Task.Run(() => ProcessEventsAsync(session));
+                }
+
                 _eventWatcher.Enabled = true;
                 _logAction($"[EventListener] Event watcher started successfully (Listening for {BlockedConnectionEventId}).");
             }
             catch (EventLogException ex)
             {
+                StopWatching();
                 _logAction($"[EventListener ERROR] Permission denied reading Security log: {ex.Message}");
                 MessageBox.Show("Could not start firewall event listener. Please run as Administrator.", "Permission Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
@@ -97,18 +126,24 @@ namespace MinimalFirewall
 
         public void Stop()
         {
+            StopWatching();
+            DisableWfpAuditing();
+        }
+
+        private void StopWatching()
+        {
+            // Disposing the watcher can wait for an active callback. Release any writer
+            // waiting for queue space before disposing it, without blocking on workers.
+            _processingSession.Stop();
             if (_eventWatcher != null)
             {
-                _eventWatcher.Enabled = false;
-                _eventWatcher.EventRecordWritten -= OnEventRecordWritten;
                 _eventWatcher.Dispose();
+                _eventWatcher.EventRecordWritten -= OnEventRecordWritten;
                 _eventWatcher = null;
                 _logAction("[EventListener] Event watcher stopped and disposed.");
             }
 
-            // Release all locks so the next lockdown session is clean
-            _pendingNotifications.Clear();
-            DisableWfpAuditing();
+            _processingSession = new ProcessingSession();
         }
 
         public void EnableAuditing()
@@ -124,60 +159,101 @@ namespace MinimalFirewall
 
         private void OnEventRecordWritten(object? sender, EventRecordWrittenEventArgs e)
         {
-            if (e.EventRecord == null)
+            var session = _processingSession;
+            if (e.EventRecord is not { } record)
             {
+                if (!session.IsStopped && e.EventException is { } error)
+                {
+                    _logAction($"[EventListener ERROR] Security log subscription: {error.Message}");
+                }
                 return;
             }
 
             try
             {
-                string xmlContent = e.EventRecord.ToXml();
-
-                // Culture-Invariant - Extract raw Direction integer from properties
-                int? rawDirectionCode = null;
-                if (e.EventRecord.Properties != null && e.EventRecord.Properties.Count > 2)
+                BlockedEvent blockedEvent;
+                using (record)
                 {
-                    try
+                    if (session.IsStopped)
                     {
-                        if (e.EventRecord.Properties[2].Value != null)
-                        {
-                            rawDirectionCode = Convert.ToInt32(e.EventRecord.Properties[2].Value);
-                        }
+                        return;
                     }
-                    catch { /* Ignore cast errors, fall back to XML parsing */ }
+
+                    blockedEvent = ParseBlockedEvent(record.ToXml());
+                    if (ParseDirection(blockedEvent["Direction"]) is not (DirectionInbound or DirectionOutbound))
+                    {
+                        blockedEvent = blockedEvent with { RawDirectionCode = ReadRawDirection(record) };
+                    }
                 }
 
-                Task.Run(async () => await ProcessFirewallBlockEventAsync(xmlContent, rawDirectionCode));
+                // Keep unread events in the Windows Security log when the workers are busy.
+                // Waiting here also avoids queuing a task (or retaining a native handle) per event.
+                if (!session.Events.Writer.TryWrite(blockedEvent))
+                {
+                    session.Events.Writer.WriteAsync(blockedEvent).AsTask().GetAwaiter().GetResult();
+                }
             }
-            catch (EventLogException) { /* Ignore log read errors */ }
+            catch (ChannelClosedException) when (session.IsStopped) { }
+            catch (EventLogException ex)
+            {
+                _logAction($"[EventListener ERROR] Could not read blocked event: {ex.Message}");
+            }
         }
 
-        private async Task ProcessFirewallBlockEventAsync(string xmlContent, int? rawDirectionCode)
+        private static int? ReadRawDirection(EventRecord record)
         {
-            string appPath = string.Empty;
-            string direction = string.Empty;
+            try
+            {
+                var properties = record.Properties;
+                return properties.Count > 2 && properties[2].Value is { } value
+                    ? Convert.ToInt32(value)
+                    : null;
+            }
+            catch (Exception ex) when (ex is EventLogException or FormatException or InvalidCastException or OverflowException)
+            {
+                return null;
+            }
+        }
+
+        internal async Task ProcessEventsAsync(ProcessingSession session)
+        {
+            await foreach (var blockedEvent in session.Events.Reader.ReadAllAsync())
+            {
+                if (session.IsStopped)
+                {
+                    break;
+                }
+
+                await ProcessFirewallBlockEventAsync(blockedEvent, session);
+            }
+        }
+
+        internal async Task ProcessFirewallBlockEventAsync(BlockedEvent blockedEvent, ProcessingSession session)
+        {
+            string? notificationKey = null;
+            PendingNotification? ownedNotification = null;
 
             try
             {
                 // Parse official Event 5157 fields.
-                string rawAppPath = GetValueFromXml(xmlContent, "Application");
-                string sourceAddress = GetValueFromXml(xmlContent, "SourceAddress");
-                string sourcePort = GetValueFromXml(xmlContent, "SourcePort");
-                string destAddress = GetValueFromXml(xmlContent, "DestAddress");
-                string destPort = GetValueFromXml(xmlContent, "DestPort");
-                string filterRtid = GetValueFromXml(xmlContent, "FilterRTID");
-                string layerRtid = GetValueFromXml(xmlContent, "LayerRTID");
-                string layerId = GetValueFromXml(xmlContent, "LayerId");
+                string rawAppPath = blockedEvent["Application"];
+                string sourceAddress = blockedEvent["SourceAddress"];
+                string sourcePort = blockedEvent["SourcePort"];
+                string destAddress = blockedEvent["DestAddress"];
+                string destPort = blockedEvent["DestPort"];
+                string filterRtid = blockedEvent["FilterRTID"];
+                string layerRtid = blockedEvent["LayerRTID"];
+                string layerId = blockedEvent["LayerId"];
 
                 // Older field names are retained as fallbacks.
-                string legacyLocalAddress = GetValueFromXml(xmlContent, "LocalAddress");
-                string legacyLocalPort = GetValueFromXml(xmlContent, "LocalPort");
-                string legacyRemoteAddress = GetValueFromXml(xmlContent, "RemoteAddress");
-                string legacyRemotePort = GetValueFromXml(xmlContent, "RemotePort");
+                string legacyLocalAddress = blockedEvent["LocalAddress"];
+                string legacyLocalPort = blockedEvent["LocalPort"];
+                string legacyRemoteAddress = blockedEvent["RemoteAddress"];
+                string legacyRemotePort = blockedEvent["RemotePort"];
 
                 if (string.IsNullOrEmpty(filterRtid))
                 {
-                    filterRtid = GetValueFromXml(xmlContent, "FilterId");
+                    filterRtid = blockedEvent["FilterId"];
                 }
 
                 string primaryLayerId = !string.IsNullOrEmpty(layerRtid)
@@ -185,8 +261,8 @@ namespace MinimalFirewall
                     : layerId;
 
                 // Prefer the event's explicit Direction field.
-                direction = ParseDirection(
-                    GetValueFromXml(xmlContent, "Direction"));
+                string direction = ParseDirection(blockedEvent["Direction"]);
+                int? rawDirectionCode = blockedEvent.RawDirectionCode;
 
                 // Fall back to the culture-invariant FWP_DIRECTION value.
                 if (direction is not (DirectionInbound or DirectionOutbound) &&
@@ -253,10 +329,10 @@ namespace MinimalFirewall
                         legacyRemotePort);
                 }
 
-                string protocol = GetValueFromXml(xmlContent, "Protocol");
+                string protocol = blockedEvent["Protocol"];
                 string filterId = filterRtid;
-                string xmlServiceName = GetValueFromXml(xmlContent, "ServiceName");
-                string pidStr = GetValueFromXml(xmlContent, "ProcessID");
+                string xmlServiceName = blockedEvent["ServiceName"];
+                string pidStr = blockedEvent["ProcessID"];
 
                 // filter noise (e.g. broadcasts, multicasts)
                 if (IsNetworkNoise(remoteAddress))
@@ -280,7 +356,7 @@ namespace MinimalFirewall
                     return;
                 }
 
-                appPath = ResolveAppPath(rawAppPath);
+                string appPath = ResolveAppPath(rawAppPath);
 
                 // Filter system
                 if (!IsValidAppPath(appPath))
@@ -288,24 +364,40 @@ namespace MinimalFirewall
                     return;
                 }
 
-                string notificationKey = $"{appPath}|{direction}";
-                if (!_pendingNotifications.TryAdd(notificationKey, true))
+                if (session.IsStopped)
                 {
                     return;
                 }
 
-                // check if snoozed/locked down
-                if (!ShouldProcessEvent(appPath))
+                bool isServiceHost = Path.GetFileName(appPath).Equals("svchost.exe", StringComparison.OrdinalIgnoreCase);
+                notificationKey = $"{appPath}|{direction}";
+                bool keepServiceHostHistory = isServiceHost && direction == DirectionOutbound;
+                if (!keepServiceHostHistory &&
+                    (HasActiveSnooze(_snoozedApps, appPath) ||
+                     (session.PendingNotifications.TryGetValue(notificationKey, out var pending) && pending.IsPublished)))
                 {
-                    ClearPendingNotification(appPath, direction);
                     return;
                 }
 
-                serviceName = ResolveServiceName(appPath, serviceName, pidStr);
+                if (!_isLockdownEnabled() || session.IsStopped || ShouldIgnoreNotification(appPath))
+                {
+                    return;
+                }
+
+                var reservation = new PendingNotification();
+                if (!HasActiveSnooze(_snoozedApps, appPath) && session.PendingNotifications.TryAdd(notificationKey, reservation))
+                {
+                    ownedNotification = reservation;
+                }
+                else if (!keepServiceHostHistory)
+                {
+                    return;
+                }
+
+                serviceName = ResolveServiceName(session, isServiceHost, serviceName, pidStr);
 
                 // Don't ignore svchost without service
-                if (Path.GetFileName(appPath).Equals("svchost.exe", StringComparison.OrdinalIgnoreCase) &&
-                    string.IsNullOrEmpty(serviceName))
+                if (isServiceHost && string.IsNullOrEmpty(serviceName))
                 {
                     serviceName = "Unknown Service";
                 }
@@ -313,7 +405,6 @@ namespace MinimalFirewall
                 // Ignore Noisy Services
                 if (IsNoisyService(serviceName))
                 {
-                    ClearPendingNotification(appPath, direction);
                     return;
                 }
 
@@ -330,26 +421,52 @@ namespace MinimalFirewall
                     LocalPort = localPort,
                     LocalAddress = localAddress,
                     FilterId = filterId,
-                    LayerId = primaryLayerId
+                    LayerId = primaryLayerId,
+                    FilterOrigin = blockedEvent["FilterOrigin"].Trim(),
+                    InterfaceIndex = blockedEvent["InterfaceIndex"]
                 };
 
                 firewallRulestatus existingRuleStatus = await _dataService.CheckfirewallRulestatusAsync(pendingContext);
+                if (session.IsStopped)
+                {
+                    return;
+                }
+
                 if (existingRuleStatus == firewallRulestatus.MfwBlock)
                 {
                     _logAction($"[EventListener] Suppressed popup: Existing MFW block rule matches for {appPath}");
-                    ClearPendingNotification(appPath, direction);
                     return;
                 }
 
                 if (existingRuleStatus == firewallRulestatus.MfwAllow)
                 {
-                    if (filterId == "0")
+                    // A local rule that looks applicable does not outweigh an actual WFP block.
+                    // Retain outbound failures for troubleshooting without asking for another Allow.
+                    if (direction == DirectionOutbound)
                     {
-                        _dataService.InvalidateRuleCache();
-                        SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
+                        _logAction($"[EventListener] Outbound block despite an apparent allow for {appPath} " +
+                            $"(service: '{serviceName}', protocol: {protocol}, remote: {remoteAddress}:{remotePort}, " +
+                            $"filter origin: '{pendingContext.FilterOrigin}', filter ID: {filterId}, " +
+                            $"interface index: {pendingContext.InterfaceIndex}).");
+                        BlockedConnectionReported?.Invoke(pendingContext);
                     }
-                    _logAction($"[EventListener] Suppressed popup: Existing MFW allow rule matches for {appPath}");
-                    ClearPendingNotification(appPath, direction);
+                    else
+                    {
+                        if (filterId == "0")
+                        {
+                            _dataService.InvalidateRuleCache();
+                            SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
+                        }
+                        _logAction($"[EventListener] Suppressed popup: Existing MFW allow rule matches for {appPath}");
+                    }
+                    return;
+                }
+
+                // Another service can share the image path of a pending alert. Keep
+                // its outbound block actionable from history without queuing another popup.
+                if (ownedNotification == null)
+                {
+                    BlockedConnectionReported?.Invoke(pendingContext);
                     return;
                 }
 
@@ -358,25 +475,25 @@ namespace MinimalFirewall
                 {
                     if (await TryApplyWildcardMatchAsync(appPath, serviceName, wildcard))
                     {
-                        SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
+                        if (!session.IsStopped)
+                        {
+                            SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(10));
+                        }
                         _logAction($"[EventListener] Suppressed popup: Wildcard rule matches for {appPath}");
 
-                        ClearPendingNotification(appPath, direction);
                         return;
                     }
 
                     _logAction($"[Wildcard] Could not apply match for {appPath}; showing the blocked connection.");
                 }
-                else if (await CheckAutoAllowTrustedAsync(appPath, direction))
+                else if (CheckAutoAllowTrusted(session, appPath, direction))
                 {
                     _logAction($"[EventListener] Suppressed popup: Auto-allowed trusted publisher for {appPath}");
-                    ClearPendingNotification(appPath, direction);
                     return;
                 }
 
-                if (ShouldIgnoreNotification(appPath))
+                if (session.IsStopped || ShouldIgnoreNotification(appPath))
                 {
-                    ClearPendingNotification(appPath, direction);
                     return;
                 }
 
@@ -400,14 +517,22 @@ namespace MinimalFirewall
                 pendingContext.ProcessOwner = owner;
 
                 _logAction($"[EventListener] Showing popup/dashboard for blocked connection: {appPath} ({direction}) to {remoteAddress}:{remotePort}");
-                PendingConnectionDetected?.Invoke(pendingContext);
+                if (!session.IsStopped && PendingConnectionDetected is { } detected)
+                {
+                    detected.Invoke(pendingContext);
+                    ownedNotification.IsPublished = true;
+                }
             }
             catch (Exception ex)
             {
                 _logAction($"[FATAL ERROR IN EVENT HANDLER] {ex.Message}");
-                if (!string.IsNullOrEmpty(appPath) && !string.IsNullOrEmpty(direction))
+            }
+            finally
+            {
+                if (notificationKey != null && ownedNotification is { IsPublished: false })
                 {
-                    ClearPendingNotification(appPath, direction);
+                    session.PendingNotifications.TryRemove(
+                        new KeyValuePair<string, PendingNotification>(notificationKey, ownedNotification));
                 }
             }
         }
@@ -460,22 +585,34 @@ namespace MinimalFirewall
             return true;
         }
 
-        private string ResolveServiceName(string appPath, string currentService, string pid)
+        private string ResolveServiceName(ProcessingSession session, bool isServiceHost, string currentService, string processId)
         {
             if (!string.IsNullOrEmpty(currentService))
             {
                 return currentService;
             }
 
-            if (Path.GetFileName(appPath).Equals("svchost.exe", StringComparison.OrdinalIgnoreCase) &&
-                !string.IsNullOrEmpty(pid) &&
-                pid != "0")
+            if (!isServiceHost || SystemDiscoveryService.ParseProcessId(processId) is not { } pid)
             {
-                string resolved = SystemDiscoveryService.GetServicesByPID(pid);
-                _logAction($"[EventListener] svchost.exe detected. PID: {pid}, Resolved: '{resolved}'");
-                return resolved;
+                return string.Empty;
             }
-            return string.Empty;
+
+            // Share concurrent lookups for the same PID, but never cache a service list:
+            // hosted services can change even while the process is still running.
+            var lookup = session.ServiceLookups.GetOrAdd(pid, _ => new Lazy<string>(() =>
+            {
+                string resolved = SystemDiscoveryService.GetServicesByPID(processId);
+                _logAction($"[EventListener] svchost.exe detected. PID: {processId}, Resolved: '{resolved}'");
+                return resolved;
+            }));
+            try
+            {
+                return lookup.Value;
+            }
+            finally
+            {
+                session.ServiceLookups.TryRemove(new KeyValuePair<uint, Lazy<string>>(pid, lookup));
+            }
         }
 
         private bool IsNoisyService(string serviceName)
@@ -511,7 +648,7 @@ namespace MinimalFirewall
             });
         }
 
-        private async Task<bool> CheckAutoAllowTrustedAsync(string appPath, string direction)
+        private bool CheckAutoAllowTrusted(ProcessingSession session, string appPath, string direction)
         {
             bool checkWhitelist = _appSettings.AutoAllowWhitelistedPublishers;
             bool checkOsTrust = _appSettings.AutoAllowSystemSignedApps;
@@ -521,66 +658,68 @@ namespace MinimalFirewall
                 return false;
             }
 
-            return await Task.Run(() =>
+            if (IsInExcludedFolder(appPath))
             {
-                if (IsInExcludedFolder(appPath))
-                {
-                    _logAction($"[AutoAllow] Skipped (excluded folder): {appPath}");
-                    return false;
-                }
+                _logAction($"[AutoAllow] Skipped (excluded folder): {appPath}");
+                return false;
+            }
 
-                if (!File.Exists(appPath))
-                {
-                    return false;
-                }
+            if (!File.Exists(appPath))
+            {
+                return false;
+            }
 
-                string? matchedPublisher = null;
-                string? publisherName = null;
-                string? trustedPublisherName = null;
+            string? matchedPublisher = null;
+            string? publisherName = null;
+            string? trustedPublisherName = null;
 
-                // Path 1: user-whitelisted publishers (gated by AutoAllowWhitelistedPublishers)
-                // Uses IsSignatureTrusted (not GetPublisherInfo) so that self-signed certs
-                // with spoofed CNs cannot bypass the whitelist.
-                if (checkWhitelist &&
-                    SignatureValidationService.IsSignatureTrusted(appPath, out publisherName) &&
-                    !string.IsNullOrEmpty(publisherName) &&
-                    _whitelistService.IsTrusted(publisherName))
-                {
-                    matchedPublisher = publisherName;
-                }
+            // Path 1: user-whitelisted publishers (gated by AutoAllowWhitelistedPublishers)
+            // Uses IsSignatureTrusted (not GetPublisherInfo) so that self-signed certs
+            // with spoofed CNs cannot bypass the whitelist.
+            if (checkWhitelist &&
+                SignatureValidationService.IsSignatureTrusted(appPath, out publisherName) &&
+                !string.IsNullOrEmpty(publisherName) &&
+                _whitelistService.IsTrusted(publisherName))
+            {
+                matchedPublisher = publisherName;
+            }
 
-                // Path 2: OS-CA signature trust (gated by AutoAllowSystemSignedApps)
-                if (matchedPublisher == null && checkOsTrust &&
-                    SignatureValidationService.IsSignatureTrusted(appPath, out trustedPublisherName) &&
-                    !string.IsNullOrEmpty(trustedPublisherName))
-                {
-                    matchedPublisher = trustedPublisherName;
-                }
+            // Path 2: OS-CA signature trust (gated by AutoAllowSystemSignedApps)
+            if (matchedPublisher == null && checkOsTrust &&
+                SignatureValidationService.IsSignatureTrusted(appPath, out trustedPublisherName) &&
+                !string.IsNullOrEmpty(trustedPublisherName))
+            {
+                matchedPublisher = trustedPublisherName;
+            }
 
-                if (matchedPublisher == null)
-                {
-                    _logAction($"[AutoAllow] Not trusted: {appPath} (publisher='{publisherName}', trustedPublisher='{trustedPublisherName}', whitelistCheck={checkWhitelist}, osTrustCheck={checkOsTrust})");
-                    return false;
-                }
+            if (matchedPublisher == null)
+            {
+                _logAction($"[AutoAllow] Not trusted: {appPath} (publisher='{publisherName}', trustedPublisher='{trustedPublisherName}', whitelistCheck={checkWhitelist}, osTrustCheck={checkOsTrust})");
+                return false;
+            }
 
-                // Must have background task service to create the rule — don't suppress popup if we can't
-                if (BackgroundTaskService == null)
-                {
-                    _logAction($"[AutoAllow] Cannot create rule (no BackgroundTaskService): {appPath}");
-                    return false;
-                }
+            // Must have background task service to create the rule — don't suppress popup if we can't
+            if (BackgroundTaskService is not { } backgroundTasks)
+            {
+                _logAction($"[AutoAllow] Cannot create rule (no BackgroundTaskService): {appPath}");
+                return false;
+            }
 
-                _logAction($"[AutoAllow] Auto-allowing '{matchedPublisher}': {appPath}");
-                string allowAction = $"Allow ({direction})";
-                var appPayload = new ApplyApplicationRulePayload
-                {
-                    AppPaths = [appPath],
-                    Action = allowAction,
-                    AutoAllowedPublisher = matchedPublisher
-                };
-                BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload));
-                return true;
-            });
+            if (session.IsStopped)
+            {
+                return false;
+            }
+
+            _logAction($"[AutoAllow] Auto-allowing '{matchedPublisher}': {appPath}");
+            string allowAction = $"Allow ({direction})";
+            var appPayload = new ApplyApplicationRulePayload
+            {
+                AppPaths = [appPath],
+                Action = allowAction,
+                AutoAllowedPublisher = matchedPublisher
+            };
+            backgroundTasks.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload));
+            return true;
         }
 
         private bool IsInExcludedFolder(string appPath)
@@ -631,10 +770,7 @@ namespace MinimalFirewall
         internal static bool IsSystemProcessId(string processId)
         {
             // Event 5157 can represent the process ID as a decimal or hexadecimal pointer.
-            bool hexPid = processId.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
-            return uint.TryParse(hexPid ? processId.AsSpan(2) : processId.AsSpan(),
-                hexPid ? NumberStyles.AllowHexSpecifier : NumberStyles.None,
-                CultureInfo.InvariantCulture, out uint pid) && pid == 4;
+            return SystemDiscoveryService.ParseProcessId(processId) == 4;
         }
 
         private static bool IsSystemIcmpv6ToAllNodes(
@@ -690,7 +826,8 @@ namespace MinimalFirewall
             {
                 var psi = new ProcessStartInfo
                 {
-                    FileName = "auditpol.exe",
+                    FileName = Path.Combine(Environment.SystemDirectory, "auditpol.exe"),
+                    WorkingDirectory = Environment.SystemDirectory,
                     Arguments = $"/set /subcategory:\"{WfpAuditSubcategoryGuid}\" /success:disable /failure:enable",
                     CreateNoWindow = true,
                     UseShellExecute = false,
@@ -712,7 +849,8 @@ namespace MinimalFirewall
             {
                 var psi = new ProcessStartInfo
                 {
-                    FileName = "auditpol.exe",
+                    FileName = Path.Combine(Environment.SystemDirectory, "auditpol.exe"),
+                    WorkingDirectory = Environment.SystemDirectory,
                     Arguments = $"/set /subcategory:\"{WfpAuditSubcategoryGuid}\" /success:disable /failure:disable",
                     CreateNoWindow = true,
                     UseShellExecute = false,
@@ -738,14 +876,15 @@ namespace MinimalFirewall
             }
 
             string broadKey = $"{appPath}|{direction}";
-            _pendingNotifications.TryRemove(broadKey, out _);
+            var pendingNotifications = _processingSession.PendingNotifications;
+            pendingNotifications.TryRemove(broadKey, out _);
 
             string keyPrefix = broadKey + "|";
-            foreach (var key in _pendingNotifications.Keys)
+            foreach (var key in pendingNotifications.Keys)
             {
                 if (key.StartsWith(keyPrefix, StringComparison.Ordinal))
                 {
-                    _pendingNotifications.TryRemove(key, out _);
+                    pendingNotifications.TryRemove(key, out _);
                 }
             }
         }
@@ -783,18 +922,6 @@ namespace MinimalFirewall
             _snoozedApps.Clear();
             _ignoredApps.Clear();
             _logAction("[EventListener] Cleared all snoozes.");
-        }
-
-        private bool ShouldProcessEvent(string appPath)
-        {
-            if (string.IsNullOrEmpty(appPath))
-            {
-                return false;
-            }
-
-            return !HasActiveSnooze(_snoozedApps, appPath) &&
-                !HasActiveSnooze(_ignoredApps, appPath) &&
-                _isLockdownEnabled();
         }
 
         private static bool HasActiveSnooze(ConcurrentDictionary<string, DateTime> snoozes, string appPath)
@@ -845,29 +972,24 @@ namespace MinimalFirewall
             return rawDirection; 
         }
 
-        private static string GetValueFromXml(string xml, string elementName)
+        internal static BlockedEvent ParseBlockedEvent(string xml, int? rawDirectionCode = null)
         {
+            var fields = new Dictionary<string, string>(StringComparer.Ordinal);
             try
             {
                 using var stringReader = new StringReader(xml);
                 using var xmlReader = XmlReader.Create(stringReader, new XmlReaderSettings { ConformanceLevel = ConformanceLevel.Fragment });
                 while (xmlReader.Read())
                 {
-                    if (xmlReader.NodeType == XmlNodeType.Element && xmlReader.Name == "Data")
+                    if (xmlReader.NodeType == XmlNodeType.Element && xmlReader.Name == "Data" &&
+                        xmlReader.GetAttribute("Name") is { } name && !fields.ContainsKey(name))
                     {
-                        if (xmlReader.GetAttribute("Name") == elementName)
+                        string value = string.Empty;
+                        if (!xmlReader.IsEmptyElement && xmlReader.Read() && xmlReader.NodeType == XmlNodeType.Text)
                         {
-                            if (xmlReader.IsEmptyElement)
-                            {
-                                return string.Empty;
-                            }
-                            xmlReader.Read();
-                            if (xmlReader.NodeType == XmlNodeType.Text)
-                            {
-                                return xmlReader.Value;
-                            }
-                            return string.Empty;
+                            value = xmlReader.Value;
                         }
+                        fields.Add(name, value);
                     }
                 }
             }
@@ -875,11 +997,7 @@ namespace MinimalFirewall
             {
                 Debug.WriteLine($"[XML PARSE ERROR] {ex.Message}");
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[UNEXPECTED XML ERROR] {ex.Message}");
-            }
-            return string.Empty;
+            return new BlockedEvent(fields, rawDirectionCode);
         }
 
         public void Dispose()

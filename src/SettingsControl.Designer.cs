@@ -117,7 +117,7 @@ namespace MinimalFirewall
             // wslOpenSnitchSwitch
             //
             wslOpenSnitchSwitch.AutoSize = true;
-            wslOpenSnitchSwitch.Location = new Point(306, 160);
+            wslOpenSnitchSwitch.Location = new Point(306, 238);
             wslOpenSnitchSwitch.Margin = new Padding(4, 3, 4, 3);
             wslOpenSnitchSwitch.Name = "wslOpenSnitchSwitch";
             wslOpenSnitchSwitch.Size = new Size(230, 20);

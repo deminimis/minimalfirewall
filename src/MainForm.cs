@@ -39,8 +39,10 @@ namespace MinimalFirewall
         private IconService _iconService = null!;
         private PublisherWhitelistService _whitelistService = null!;
         private BackgroundFirewallTaskService _backgroundTaskService = null!;
-        private WslOpenSnitchBridge _wslBridge = null!;
-        private bool _wslSetupRetried;
+        private WslBridges _wslBridges = null!;
+        private readonly HashSet<string> _wslSetupRetried = [];
+        private readonly Queue<(string Distro, WslSetupStep Step)> _wslSetupSteps = [];
+        private bool _wslSetupVisible;
         private MainViewModel _mainViewModel = null!;
         private readonly Queue<PendingConnectionViewModel> _popupQueue = [];
         private volatile bool _isPopupVisible = false;
@@ -61,7 +63,11 @@ namespace MinimalFirewall
         private Icon? _defaultTrayIcon;
         private Icon? _unlockedTrayIcon;
         private Icon? _alertTrayIcon;
-        private bool _isRefreshingData = false;
+        private TaskCompletionSource? _refreshCompletion;
+        private bool IsRefreshingData => _refreshCompletion != null;
+        private bool _isInitializing = true;
+        private CancellationToken? _windowRulesLoad;
+        private bool IsLoadingWindowRules => _windowRulesLoad is { IsCancellationRequested: false };
         private bool _isSentryServiceStarted = false;
         private readonly bool _startMinimized;
        
@@ -109,6 +115,7 @@ namespace MinimalFirewall
 
             // Event Subscriptions
             _backgroundTaskService.QueueCountChanged += OnQueueCountChanged;
+            _backgroundTaskService.RuleDecisionFailed += OnRuleDecisionFailed;
             _backgroundTaskService.WildcardRulesChanged += OnWildcardRulesChanged;
             _mainViewModel.PendingConnections.CollectionChanged += PendingConnections_CollectionChanged;
             _mainViewModel.PopupRequired += OnPopupRequired;
@@ -182,44 +189,71 @@ namespace MinimalFirewall
 
             settingsControl1.Initialize(_appSettings, _startupService, _whitelistService, _actionsService, _activityLogger, _mainViewModel, appImageList, "Version " + Assembly.GetExecutingAssembly().GetName()?.Version?.ToString(3));
 
-            _wslBridge = new WslOpenSnitchBridge(msg => _activityLogger.LogDebug(msg));
-            _wslBridge.ConnectionAsked += _mainViewModel.AddWslPendingConnection;
-            _mainViewModel.WslBridge = _wslBridge;
+            _wslBridges = new WslBridges(msg => _activityLogger.LogDebug(msg));
+            _wslBridges.ConnectionAsked += _mainViewModel.AddWslPendingConnection;
+            _mainViewModel.WslBridges = _wslBridges;
             // Deferred so a change made from the Rules tab finishes before the list is rebuilt.
-            _wslBridge.RulesChanged += () =>
+            _wslBridges.RulesChanged += () =>
             {
                 if (IsHandleCreated && !IsDisposed) BeginInvoke(() =>
                 {
+                    _mainViewModel.RemoveUnansweredWslConnections();
                     _mainViewModel.MergeWslRules();
                     rulesControl1.ApplyRulesFilters();
                     applicationsControl1.RefreshApplications();
                 });
             };
-            _wslBridge.Failed += step => SafeInvoke(() => ShowWslSetupStep(step));
-            _wslBridge.Connected += () => SafeInvoke(() =>
+            _wslBridges.Failed += (distro, step) => SafeInvoke(() =>
             {
-                if (!_wslSetupRetried) return;
-                _wslSetupRetried = false;
-                BeginInvoke(() => MessageBox.Show(this, "WSL filtering is active. While Lockdown Mode is on, new Linux programs now ask before they connect.",
+                _wslSetupSteps.Enqueue((distro, step));
+                // Several distros can fail at once: one dialog at a time.
+                if (!_wslSetupVisible) BeginInvoke(ShowWslSetupSteps);
+            });
+            _wslBridges.Connected += distro => SafeInvoke(() =>
+            {
+                if (!_wslSetupRetried.Remove(distro)) return;
+                BeginInvoke(() => MessageBox.Show(this, $"WSL filtering is active in {distro}. While Lockdown Mode is on, new Linux programs now ask before they connect.",
                     "Filter WSL programs", MessageBoxButtons.OK, MessageBoxIcon.Information));
             });
-            if (_appSettings.WslOpenSnitchEnabled) _wslBridge.Start();
+            if (_appSettings.WslOpenSnitchEnabled) _wslBridges.Start(_appSettings.WslIgnoredDistros);
+        }
+
+        private void ShowWslSetupSteps()
+        {
+            if (_wslSetupVisible) return;
+            _wslSetupVisible = true;
+            try
+            {
+                while (_wslSetupSteps.TryDequeue(out var next))
+                {
+                    // Skip a step that was fixed or dismissed while another dialog was open.
+                    if (!_appSettings.WslOpenSnitchEnabled || _wslBridges.Find(next.Distro) is { IsRunning: true }) continue;
+                    ShowWslSetupStep(next.Distro, next.Step);
+                }
+            }
+            finally
+            {
+                _wslSetupVisible = false;
+            }
         }
 
         // Guides the user through one missing prerequisite at a time; nothing is installed without them.
-        private void ShowWslSetupStep(WslSetupStep step)
+        private void ShowWslSetupStep(string distro, WslSetupStep step)
         {
-            _wslSetupRetried = false;
+            _wslSetupRetried.Remove(distro);
+            // The queue command is too long to read in a dialog; it is one click away instead.
+            bool collapse = step.Commands.Length > 300;
             var page = new TaskDialogPage
             {
                 Caption = "Filter WSL programs",
                 Heading = step.Problem,
-                Text = step.Commands.Length > 0 ? $"{step.Instructions}\n\n{step.Commands}" : step.Instructions,
-                Footnote = "WSL programs are not filtered until this is done.",
+                Text = step.Commands.Length > 0 && !collapse ? $"{step.Instructions}\n\n{step.Commands}" : step.Instructions,
+                Footnote = distro.Length > 0 ? $"Programs in {distro} are not filtered until this is done." : "WSL programs are not filtered until this is done.",
                 Icon = TaskDialogIcon.Warning,
                 SizeToContent = true,
                 AllowCancel = true,
             };
+            if (collapse) page.Expander = new TaskDialogExpander(step.Commands) { CollapsedButtonText = "Show command", ExpandedButtonText = "Hide command" };
             if (step.Commands.Length > 0)
             {
                 var copy = new TaskDialogButton(step.RunInWsl ? "Copy command and open WSL" : "Copy command") { AllowCloseDialog = false };
@@ -228,7 +262,7 @@ namespace MinimalFirewall
                     try
                     {
                         Clipboard.SetText(step.Commands);
-                        if (step.RunInWsl) Process.Start(new ProcessStartInfo("wsl.exe", "--cd ~") { UseShellExecute = true });
+                        if (step.RunInWsl) Process.Start(new ProcessStartInfo("wsl.exe", ["-d", distro, "--cd", "~"]) { UseShellExecute = true });
                     }
                     catch (Exception ex) when (ex is ExternalException or Win32Exception)
                     {
@@ -239,12 +273,21 @@ namespace MinimalFirewall
             }
             var retry = new TaskDialogButton("Check again");
             page.Buttons.Add(retry);
+            var ignore = new TaskDialogButton($"Do not filter {distro}");
+            if (distro.Length > 0) page.Buttons.Add(ignore);
             page.Buttons.Add(TaskDialogButton.Close);
 
-            if (TaskDialog.ShowDialog(this, page) != retry) return;
-            _wslSetupRetried = true;
-            _wslBridge.Stop();
-            _wslBridge.Start();
+            var result = TaskDialog.ShowDialog(this, page);
+            if (result == ignore)
+            {
+                _appSettings.WslIgnoredDistros = [.. _appSettings.WslIgnoredDistros, distro];
+                _wslBridges.Remove(distro);
+            }
+            else if (result == retry)
+            {
+                _wslSetupRetried.Add(distro);
+                _wslBridges.Retry(_appSettings.WslIgnoredDistros);
+            }
         }
 
         private void OnQueueCountChanged(int count)
@@ -263,6 +306,9 @@ namespace MinimalFirewall
             SafeInvoke(() => wildcardRulesControl1.LoadRules());
         }
 
+        private void OnRuleDecisionFailed(string message) =>
+            SafeInvoke(() => notifyIcon?.ShowBalloonTip(5000, "Firewall rule change failed", message, ToolTipIcon.Warning));
+
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
@@ -275,7 +321,7 @@ namespace MinimalFirewall
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
 
             _appSettings?.PropertyChanged -= AppSettings_PropertyChanged;
-            _wslBridge?.Dispose();
+            _wslBridges?.Dispose();
 
             _cachedArrowPen?.Dispose();
             base.OnFormClosed(e);
@@ -300,8 +346,6 @@ namespace MinimalFirewall
             SetupAppIcons();
             if (!_startMinimized)
             {
-                await DisplayCurrentTabData();
-
                 ShowInTaskbar = true;
 
                 _fadeTimer?.Dispose();
@@ -321,9 +365,20 @@ namespace MinimalFirewall
             }
 
             _actionsService.CleanupTemporaryRulesOnStartup();
+            if (!_actionsService.RepairLegacyUwpRulesOnStartup())
+            {
+                notifyIcon?.ShowBalloonTip(5000, "UWP firewall rules",
+                    "Some older UWP rules could not be repaired. Review them in Windows Firewall.", ToolTipIcon.Warning);
+            }
             if (_appSettings.StartOnSystemStartup)
             {
-                _startupService.VerifyAndCorrectStartupTaskPath();
+                string? error = _startupService.SetStartup(true);
+                if (error != null)
+                {
+                    _activityLogger.LogDebug($"[Startup] Could not repair the Start with Windows task: {error}");
+                    notifyIcon?.ShowBalloonTip(5000, "Start with Windows",
+                        $"Could not repair the startup task: {error}", ToolTipIcon.Warning);
+                }
             }
             if (MainViewModel.IsLockedDown)
             {
@@ -371,6 +426,11 @@ namespace MinimalFirewall
             settingsControl1.LoadSettingsToUI();
             SetupAutoRefreshTimer();
             UpdateIconColumnVisibility();
+            _isInitializing = false;
+            if (Visible)
+            {
+                await RefreshWindowDataAsync();
+            }
         }
 
         private void FadeTimer_Tick(object? sender, EventArgs e)
@@ -589,7 +649,10 @@ namespace MinimalFirewall
         private void UpdateIconColumnVisibility()
         {
             rulesControl1.UpdateIconColumnVisibility();
-            applicationsControl1.RefreshApplications();
+            if (!_isInitializing && Visible && mainTabControl.SelectedTab == applicationsTabPage)
+            {
+                applicationsControl1.RefreshApplications();
+            }
             dashboardControl1.SetIconColumnVisibility(_appSettings.ShowAppIcons);
             liveConnectionsControl1.UpdateIconColumnVisibility();
         }
@@ -721,10 +784,17 @@ namespace MinimalFirewall
                 _mainViewModel?.UpdateDnsTimerInterval();
             }
 
-            if (e.PropertyName == nameof(AppSettings.WslOpenSnitchEnabled) && _wslBridge != null)
+            if (e.PropertyName == nameof(AppSettings.WslOpenSnitchEnabled) && _wslBridges != null)
             {
-                if (_appSettings.WslOpenSnitchEnabled) _wslBridge.Start();
-                else _wslBridge.Stop();
+                if (_appSettings.WslOpenSnitchEnabled)
+                {
+                    _appSettings.WslIgnoredDistros = [];
+                    _wslBridges.Start([]);
+                }
+                else
+                {
+                    _wslBridges.Stop();
+                }
             }
         }
 
@@ -1006,14 +1076,15 @@ namespace MinimalFirewall
                 }
 
                 var newRule = wildcardDialog.NewRule;
-                if (newRule.IsIgnore)
+                // A WSL question is answered by the saved wildcard, not by a rule for the whole program.
+                if (newRule.IsIgnore || pending.IsWsl)
                 {
                     if (!await _mainViewModel.CreateWildcardRuleAsync(pending, newRule))
                     {
                         _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                         if (!IsDisposed && !Disposing)
                         {
-                            MessageBox.Show(this, "Could not save the wildcard Ignore rule.", "Wildcard rule not applied",
+                            MessageBox.Show(this, "Could not save the wildcard rule.", "Wildcard rule not applied",
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         }
                     }
@@ -1273,6 +1344,7 @@ namespace MinimalFirewall
 
         private async void ShowWindow(object? sender, EventArgs e)
         {
+            bool restoring = !Visible || WindowState == FormWindowState.Minimized;
             Opacity = 1;
             ShowInTaskbar = true;
 
@@ -1289,8 +1361,10 @@ namespace MinimalFirewall
             }
 
             SetupAutoRefreshTimer();
-            await DisplayCurrentTabData();
-            await RefreshRulesListAsync();
+            if (restoring && !_isInitializing)
+            {
+                await RefreshWindowDataAsync();
+            }
         }
 
         private void ExitApplication(object? sender, EventArgs e)
@@ -1344,6 +1418,7 @@ namespace MinimalFirewall
             _mainViewModel.DashboardActionProcessed -= OnDashboardActionProcessed;
             _mainViewModel.SystemChangesUpdated -= OnSystemChangesUpdated;
             _backgroundTaskService.QueueCountChanged -= OnQueueCountChanged;
+            _backgroundTaskService.RuleDecisionFailed -= OnRuleDecisionFailed;
             _backgroundTaskService.WildcardRulesChanged -= OnWildcardRulesChanged;
 
             Application.Exit();
@@ -1370,14 +1445,15 @@ namespace MinimalFirewall
 
             _mainViewModel.ClearRulesData();
 
-            foreach (var pending in _mainViewModel.PendingConnections.ToList())
+            // opensnitchd still waits for the answer to a WSL question.
+            foreach (var pending in _mainViewModel.PendingConnections.Where(p => !p.IsWsl).ToList())
             {
                 _eventListenerService.ClearPendingNotification(
                     pending.AppPath,
                     pending.Direction);
+                _mainViewModel.PendingConnections.Remove(pending);
             }
 
-            _mainViewModel.PendingConnections.Clear();
             _mainViewModel.SystemChanges.Clear();
             auditControl1.ApplySearchFilter();
             groupsControl1.ClearGroups();
@@ -1385,20 +1461,12 @@ namespace MinimalFirewall
 
             _dataService.ClearCaches();
             _iconService.ClearCache();
-            await Task.Run(() =>
-            {
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true);
-                GC.WaitForPendingFinalizers();
-                if (Environment.OSVersion.Platform == PlatformID.Win32NT)
-                {
-                    SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, -1, -1);
-                }
-            });
+            await Task.Run(() => CollectMemory("Tray hide", trimWorkingSet: true));
         }
         #endregion
 
         #region Tab Loading and Filtering
-        private async Task DisplayCurrentTabData()
+        private async Task DisplayCurrentTabData(bool useLoadedRules = false)
         {
             if (mainTabControl is null)
             {
@@ -1424,11 +1492,18 @@ namespace MinimalFirewall
                     case "dashboardTabPage":
                         break;
                     case "rulesTabPage":
-                        await ForceDataRefreshAsync(true);
+                        if (useLoadedRules)
+                        {
+                            await rulesControl1.OnTabSelectedAsync();
+                        }
+                        else
+                        {
+                            await ForceDataRefreshAsync(true);
+                        }
                         break;
                     case "applicationsTabPage":
-                        // The view only needs the MFW rule list: reuse it when loaded, and never force a UWP rescan.
-                        if (_mainViewModel.ApplicationRules.Count > 0)
+                        // A successfully loaded snapshot can also be empty.
+                        if (useLoadedRules || _mainViewModel.ApplicationRules.Count > 0)
                         {
                             applicationsControl1.RefreshApplications();
                         }
@@ -1446,6 +1521,7 @@ namespace MinimalFirewall
                             _firewallSentryService.Start();
                             _isSentryServiceStarted = true;
                         }
+                        auditControl1.ApplySearchFilter();
                         await ScanForSystemChangesAsync(true);
                         break;
                     case "groupsTabPage":
@@ -1458,12 +1534,12 @@ namespace MinimalFirewall
                 }
             }
             catch (OperationCanceledException) { }
-            ResumeLayout(true);
+            finally { ResumeLayout(true); }
         }
 
         public async Task ForceDataRefreshAsync(bool forceUwpScan = false, bool showStatus = true, StatusForm? statusFormInstance = null)
         {
-            if (_isRefreshingData)
+            if (IsRefreshingData || IsLoadingWindowRules)
             {
                 return;
             }
@@ -1473,7 +1549,7 @@ namespace MinimalFirewall
             StatusForm? statusForm = null;
             try
             {
-                _isRefreshingData = true;
+                _refreshCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 statusForm = statusFormInstance;
                 if (showStatus && statusForm == null && Visible)
                 {
@@ -1485,15 +1561,20 @@ namespace MinimalFirewall
                 UpdateUIForRefresh();
                 _iconService.ClearCache();
 
-                await rulesControl1.RefreshDataAsync(forceUwpScan, progress, token);
-                applicationsControl1.RefreshApplications();
+                await _mainViewModel.RefreshRulesDataAsync(token, progress);
 
-                if (token.IsCancellationRequested)
+                if (Visible && mainTabControl.SelectedTab == rulesTabPage)
                 {
-                    _mainViewModel.ClearRulesData();
-                    GC.Collect();
-                    return;
+                    await rulesControl1.OnTabSelectedAsync();
                 }
+                else if (Visible && mainTabControl.SelectedTab == applicationsTabPage)
+                {
+                    applicationsControl1.RefreshApplications();
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                CollectMemory("Canceled rule refresh");
             }
             finally
             {
@@ -1501,23 +1582,43 @@ namespace MinimalFirewall
                 {
                     statusForm.Close();
                 }
-                _isRefreshingData = false;
-                UpdateUIAfterRefresh();
+                CompleteDataRefresh();
             }
         }
 
 
-        private async Task RefreshRulesListAsync()
+        private async Task RefreshWindowDataAsync()
         {
+            if (mainTabControl.SelectedTab == systemChangesTabPage)
+            {
+                // Audit refreshes its own baseline and should not also enumerate the rules grid's data.
+                await DisplayCurrentTabData();
+                return;
+            }
+
+            var token = ResetScanToken();
+            _windowRulesLoad = token;
             try
             {
-                await rulesControl1.RefreshDataAsync();
-                if (Visible)
+                await _mainViewModel.RefreshRulesDataAsync(token);
+                if (_refreshCompletion is { } previousRefresh)
                 {
-                    await DisplayCurrentTabData();
+                    await previousRefresh.Task.WaitAsync(token);
                 }
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            finally
+            {
+                if (_windowRulesLoad == token)
+                {
+                    _windowRulesLoad = null;
+                }
+            }
+
+            if (!token.IsCancellationRequested && Visible && !IsDisposed)
+            {
+                await DisplayCurrentTabData(useLoadedRules: true);
+            }
         }
 
         private void UpdateUIForRefresh()
@@ -1530,8 +1631,12 @@ namespace MinimalFirewall
             });
         }
 
-        private void UpdateUIAfterRefresh()
+        private void CompleteDataRefresh(bool updateUi = true)
         {
+            var completion = _refreshCompletion;
+            _refreshCompletion = null;
+            completion?.SetResult();
+            if (!updateUi) return;
             SafeInvoke(() =>
             {
                 rescanButton.Text = "";
@@ -1547,14 +1652,21 @@ namespace MinimalFirewall
                 token = ResetScanToken();
             }
 
+            StatusForm? statusForm = null;
             try
             {
-                if (showStatusWindow && Visible)
+                if (showStatusWindow && Visible && _auditStatusForm == null)
                 {
-                    _auditStatusForm = new StatusForm("Scanning for system changes...", _appSettings);
-                    var progressIndicator = new Progress<int>(p => _auditStatusForm?.UpdateProgress(p));
-                    _auditStatusForm.Show(this);
-                    progress = progressIndicator;
+                    statusForm = new StatusForm("Scanning for system changes...", _appSettings);
+                    _auditStatusForm = statusForm;
+                    progress = new Progress<int>(p =>
+                    {
+                        if (!statusForm.IsDisposed)
+                        {
+                            statusForm.UpdateProgress(p);
+                        }
+                    });
+                    statusForm.Show(this);
                 }
                 await _mainViewModel.ScanForSystemChangesAsync(token, progress);
             }
@@ -1562,16 +1674,17 @@ namespace MinimalFirewall
             {
                 if (token.IsCancellationRequested)
                 {
-                    _mainViewModel.SystemChanges.Clear();
-                    auditControl1.ApplySearchFilter();
-                    GC.Collect();
+                    CollectMemory("Canceled Audit view scan");
                 }
-                if (_auditStatusForm?.IsDisposed == false)
+                if (statusForm?.IsDisposed == false)
                 {
-                    _auditStatusForm?.Close();
+                    statusForm.Close();
                 }
 
-                _auditStatusForm = null;
+                if (_auditStatusForm == statusForm)
+                {
+                    _auditStatusForm = null;
+                }
             }
         }
 
@@ -1585,7 +1698,7 @@ namespace MinimalFirewall
                 return;
             }
 
-            if (_isRefreshingData)
+            if (IsRefreshingData || IsLoadingWindowRules)
             {
                 return;
             }
@@ -1595,7 +1708,7 @@ namespace MinimalFirewall
             StatusForm? statusForm = null;
             try
             {
-                _isRefreshingData = true;
+                _refreshCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 statusForm = statusFormInstance;
                 if (showStatus && statusForm == null && Visible)
                 {
@@ -1618,8 +1731,7 @@ namespace MinimalFirewall
                 {
                     statusForm.Close();
                 }
-                _isRefreshingData = false;
-                if (showStatus) UpdateUIAfterRefresh();
+                CompleteDataRefresh(updateUi: showStatus);
             }
         }
 
@@ -1656,7 +1768,10 @@ namespace MinimalFirewall
                 _tabUnloadTimers.Remove(selectedTab.Name);
             }
 
-            await DisplayCurrentTabData();
+            if (Visible && !_isInitializing && !IsLoadingWindowRules)
+            {
+                await DisplayCurrentTabData();
+            }
         }
 
         private void MainTabControl_Deselecting(object sender, TabControlCancelEventArgs e)
@@ -1666,7 +1781,10 @@ namespace MinimalFirewall
                 return;
             }
 
-            _scanCts?.Cancel();
+            if (!IsLoadingWindowRules)
+            {
+                _scanCts?.Cancel();
+            }
 
             string[] tabsToUnload = ["rulesTabPage", "systemChangesTabPage", "groupsTabPage", "liveConnectionsTabPage", "wildcardRulesTabPage"];
             if (tabsToUnload.Contains(e.TabPage.Name))
@@ -1762,6 +1880,11 @@ namespace MinimalFirewall
 
         private async void RescanButton_Click(object? sender, EventArgs e)
         {
+            if (_isInitializing || IsLoadingWindowRules)
+            {
+                return;
+            }
+
             if (mainTabControl.SelectedTab != null)
             {
                 _activityLogger.LogDebug($"Rescan triggered for tab: {mainTabControl.SelectedTab.Text}");
@@ -1896,7 +2019,7 @@ namespace MinimalFirewall
             }
             else if (button.Name == "rescanButton")
             {
-                if (_isRefreshingData)
+                if (IsRefreshingData)
                 {
                     TextRenderer.DrawText(e.Graphics, "...", button.Font, button.ClientRectangle, button.ForeColor, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
                     return;
@@ -1920,6 +2043,52 @@ namespace MinimalFirewall
         #endregion
 
         #region Helpers
+
+        private void CollectMemory(string reason, bool trimWorkingSet = false)
+        {
+            bool profile = _activityLogger.IsEnabled;
+            using var process = profile || trimWorkingSet ? Process.GetCurrentProcess() : null;
+            long workingSetBefore = profile ? process!.WorkingSet64 : 0;
+            long managedBefore = profile ? GC.GetTotalMemory(false) : 0;
+            var elapsed = Stopwatch.StartNew();
+            double finalizerMilliseconds = 0;
+            if (trimWorkingSet)
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true);
+            }
+            else
+            {
+                GC.Collect();
+            }
+
+            double gcMilliseconds = elapsed.Elapsed.TotalMilliseconds;
+            if (trimWorkingSet)
+            {
+                elapsed.Restart();
+                GC.WaitForPendingFinalizers();
+                finalizerMilliseconds = elapsed.Elapsed.TotalMilliseconds;
+            }
+
+            string trimResult = "";
+            process?.Refresh();
+            long workingSetAfterGc = profile ? process!.WorkingSet64 : 0;
+            if (trimWorkingSet && OperatingSystem.IsWindows())
+            {
+                elapsed.Restart();
+                bool trimmed = SetProcessWorkingSetSize(process!.Handle, -1, -1);
+                trimResult = $"; finalizers: {finalizerMilliseconds:F1} ms; " +
+                    $"working-set trim: {elapsed.Elapsed.TotalMilliseconds:F1} ms, success={trimmed}";
+            }
+
+            if (profile)
+            {
+                process!.Refresh();
+                _activityLogger.LogDebug($"[Memory] {reason}: forced GC: {gcMilliseconds:F1} ms; " +
+                    $"managed: {managedBefore / 1024:N0} -> {GC.GetTotalMemory(false) / 1024:N0} KiB; " +
+                    $"working set (before, after GC/finalizers, final): {workingSetBefore / 1024:N0}, " +
+                    $"{workingSetAfterGc / 1024:N0}, {process.WorkingSet64 / 1024:N0} KiB{trimResult}");
+            }
+        }
 
         private CancellationToken ResetScanToken()
         {
