@@ -553,6 +553,8 @@ namespace MinimalFirewall
                 return;
             }
 
+            // Windows Firewall does not see Linux programs.
+            createAdvancedRuleToolStripMenuItem.Visible = !pending.IsWsl;
             allowAndTrustPublisherToolStripMenuItem.Visible =
                 !string.IsNullOrEmpty(pending.AppPath) &&
                 File.Exists(pending.AppPath) &&

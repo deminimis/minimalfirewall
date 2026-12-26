@@ -44,7 +44,7 @@ if os.system('systemctl is-active --quiet opensnitch') != 0:
     print('ERROR service', flush=True)
     sys.exit(1)
 SOCK = '/tmp/osui.sock'
-lock = threading.Lock()
+lock = threading.RLock()
 waiting = {}
 seq = [0]
 
@@ -86,12 +86,21 @@ streams = []
 def notifications(requests, ctx):
     # Rule changes from Minimal Firewall are pushed to the daemon on this stream.
     q = queue.Queue()
-    with lock:
-        streams.append(q)
+    def track(change):
+        with lock:
+            change(q)
+            # Without a stream a rule change cannot reach the daemon.
+            out('STREAMS %d' % len(streams))
+    track(streams.append)
     def drain():
-        for _ in requests:
+        # Iterating raises when the daemon disconnects abruptly; the handler must still end.
+        try:
+            for _ in requests:
+                pass
+        except Exception:
             pass
-        q.put(None)
+        finally:
+            q.put(None)
     threading.Thread(target=drain, daemon=True).start()
     try:
         while True:
@@ -100,8 +109,7 @@ def notifications(requests, ctx):
                 return
             yield item
     finally:
-        with lock:
-            streams.remove(q)
+        track(streams.remove)
 
 def reader():
     for line in sys.stdin:
@@ -149,6 +157,7 @@ reader()
         // Persistent daemon rules by name, shown in the Rules tab.
         private Dictionary<string, WslRule> _rules = [];
         private ulong _notificationId;
+        private volatile bool _daemonListening;
 
         public event Action<PendingConnectionViewModel>? ConnectionAsked;
 
@@ -165,13 +174,14 @@ reader()
         }
 
         // Rule changes are applied to the list only once they reached the bridge, so the views never show
-        // a change that opensnitchd did not receive. False when the bridge is not running.
+        // a change that opensnitchd did not receive. False when opensnitchd is not connected or the rule has
+        // settings that would be lost.
         public bool SetAction(string ruleName, bool allow)
         {
             WslRule? rule;
             lock (_lock)
             {
-                if (!_rules.TryGetValue(ruleName, out rule)) return false;
+                if (!_rules.TryGetValue(ruleName, out rule) || !rule.Editable) return false;
             }
             return Save(rule with { Action = allow ? "allow" : "deny" });
         }
@@ -192,9 +202,9 @@ reader()
             WslRule rule;
             lock (_lock)
             {
-                var existing = _rules.Values.FirstOrDefault(r => r.Operand == "process.path" && r.Data == linuxPath);
-                rule = (existing ?? new WslRule(OpenSnitchProtocol.RuleName(linuxPath), true, "", "always", "simple", "process.path", linuxPath))
-                    with { Action = allow ? "allow" : "deny" };
+                var existing = _rules.Values.FirstOrDefault(r => r.Editable && r.OperatorType == "simple" && r.Operand == "process.path" && r.Data == linuxPath);
+                rule = (existing ?? OpenSnitchProtocol.ProgramRule(linuxPath, "", "always"))
+                    with { Action = allow ? "allow" : "deny", Enabled = true, Sensitive = true };
             }
             return Save(rule);
         }
@@ -223,6 +233,7 @@ reader()
 
         private bool Notify(WslRule rule, bool delete)
         {
+            if (!_daemonListening) return false;
             _log($"[WSL] {(delete ? "delete" : "change")} rule {rule.Name}");
             byte[] message = _protocol.WriteNotification(Interlocked.Increment(ref _notificationId), delete, rule);
             return Send($"NOTIFY {Convert.ToBase64String(message)}");
@@ -316,6 +327,7 @@ reader()
             {
             }
             process.Dispose();
+            _daemonListening = false;
             lock (_lock)
             {
                 _waiting.Clear();
@@ -374,6 +386,10 @@ reader()
             else if (parts[0] == "ASK" && parts.Length == 3 && long.TryParse(parts[1], out long id))
             {
                 OnAsk(id, Convert.FromBase64String(parts[2]));
+            }
+            else if (parts[0] == "STREAMS" && parts.Length == 2)
+            {
+                _daemonListening = parts[1] != "0";
             }
             else if (parts[0] == "RULES" && parts.Length == 2)
             {
@@ -439,7 +455,7 @@ reader()
                 (ids, created) = entry;
             }
             var (action, ruleDuration) = OpenSnitchProtocol.MapDecision(decision, duration);
-            var rule = new WslRule(OpenSnitchProtocol.RuleName(processPath), true, action, ruleDuration, "simple", "process.path", processPath);
+            var rule = OpenSnitchProtocol.ProgramRule(processPath, action, ruleDuration);
             _log($"[WSL] {action} {ruleDuration} {processPath}");
 
             if (DateTime.UtcNow - created >= AnswerTimeout)
@@ -453,8 +469,17 @@ reader()
                 return;
             }
 
+            bool saved = false;
+            if (ruleDuration == "always")
+            {
+                // opensnitchd renames a second rule of the same name, so replace a disabled one and save only once.
+                bool exists;
+                lock (_lock) exists = _rules.ContainsKey(rule.Name);
+                saved = exists && Save(rule);
+            }
             string encoded = Convert.ToBase64String(_protocol.WriteRule(rule));
-            if (Send([.. ids.Select(id => $"REPLY {id} {encoded}")]) && ruleDuration == "always")
+            string once = Convert.ToBase64String(_protocol.WriteRule(ruleDuration == "always" ? rule with { Duration = "once" } : rule));
+            if (Send([.. ids.Select((id, i) => $"REPLY {id} {(i == 0 && !saved ? encoded : once)}")]) && ruleDuration == "always" && !saved)
             {
                 lock (_lock) _rules[rule.Name] = rule;
                 RulesChanged?.Invoke();
@@ -462,16 +487,18 @@ reader()
         }
     }
 
-    // A persistent opensnitch rule as the daemon reports it.
-    public sealed record WslRule(string Name, bool Enabled, string Action, string Duration, string OperatorType, string Operand, string Data);
+    // A persistent opensnitch rule as the daemon reports it. Editable is false when it has settings this record
+    // does not hold (several conditions, precedence, description...): writing it back would lose them.
+    public sealed record WslRule(string Name, bool Enabled, string Action, string Duration, string OperatorType, string Operand, string Data,
+        bool Sensitive = false, bool Editable = true);
 
     // Minimal protobuf codec for the opensnitch ui.proto messages the bridge needs. Connection is the same in 1.5
     // and 1.6; the Rule field numbers and the Action values used in Notification.type are not.
     public sealed record OpenSnitchProtocol(int NameField, int EnabledField, int ActionField, int DurationField, int OperatorField,
-        int DeleteRuleAction, int ChangeRuleAction)
+        int DeleteRuleAction, int ChangeRuleAction, int CreatedField)
     {
-        public static readonly OpenSnitchProtocol V15 = new(1, 2, 4, 5, 6, 6, 7);
-        public static readonly OpenSnitchProtocol V16 = new(2, 4, 7, 8, 9, 9, 10);
+        public static readonly OpenSnitchProtocol V15 = new(1, 2, 4, 5, 6, 6, 7, 0);
+        public static readonly OpenSnitchProtocol V16 = new(2, 4, 7, 8, 9, 9, 10, 1);
 
         public static OpenSnitchProtocol ForVersion(string version) =>
             version.StartsWith("1.5.", StringComparison.Ordinal) ? V15 : V16;
@@ -507,7 +534,7 @@ reader()
         public WslRule ReadRule(byte[] data)
         {
             string name = "", action = "", duration = "", opType = "", operand = "", opData = "";
-            bool enabled = false;
+            bool enabled = false, sensitive = false, editable = true;
             foreach (var (field, value, bytes) in ReadFields(data))
             {
                 if (field == NameField) name = Text(bytes);
@@ -516,15 +543,18 @@ reader()
                 else if (field == DurationField) duration = Text(bytes);
                 else if (field == OperatorField)
                 {
-                    foreach (var (opField, _, opBytes) in ReadFields(bytes ?? []))
+                    foreach (var (opField, opValue, opBytes) in ReadFields(bytes ?? []))
                     {
                         if (opField == 1) opType = Text(opBytes);
                         else if (opField == 2) operand = Text(opBytes);
                         else if (opField == 3) opData = Text(opBytes);
+                        else if (opField == 4) sensitive = opValue != 0;
+                        else editable = false;
                     }
                 }
+                else if (field != CreatedField && (value != 0 || bytes?.Length > 0)) editable = false;
             }
-            return new WslRule(name, enabled, action, duration, opType, operand, opData);
+            return new WslRule(name, enabled, action, duration, opType, operand, opData, sensitive, editable && opType != "list");
         }
 
         // Maps a Minimal Firewall decision to an opensnitch rule action and duration.
@@ -539,14 +569,19 @@ reader()
             _ => ("deny", "once"),
         };
 
+        // Sensitive, because Linux paths that differ only by case are different programs.
+        public static WslRule ProgramRule(string processPath, string action, string duration) =>
+            new(RuleName(processPath), true, action, duration, "simple", "process.path", processPath, Sensitive: true);
+
         // One rule per program: a later decision replaces the earlier one. The readable part maps case and
         // punctuation together (/opt/App/run and /opt/app/run), so a hash of the exact path keeps names unique.
+        // opensnitchd uses the name as a file name, which Linux limits to 255 bytes.
         public static string RuleName(string processPath)
         {
             string readable = new string(processPath.ToLowerInvariant()
                 .Select(c => char.IsAsciiLetterOrDigit(c) ? c : '-').ToArray()).Trim('-');
             string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(processPath)))[..8];
-            return $"mfw-{readable}-{hash.ToLowerInvariant()}";
+            return $"mfw-{readable[..Math.Min(readable.Length, 200)]}-{hash.ToLowerInvariant()}";
         }
 
         public byte[] WriteRule(WslRule rule)
@@ -555,6 +590,11 @@ reader()
             WriteString(op, 1, rule.OperatorType);
             WriteString(op, 2, rule.Operand);
             WriteString(op, 3, rule.Data);
+            if (rule.Sensitive)
+            {
+                op.Add(4 << 3);
+                op.Add(1);
+            }
 
             var buffer = new List<byte>();
             WriteString(buffer, NameField, rule.Name);

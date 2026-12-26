@@ -1185,6 +1185,7 @@ namespace MinimalFirewall
             if (pending.WslReply != null)
             {
                 pending.WslReply(decision, duration);
+                if (decision == "Ignore") eventListenerService.IgnoreNotificationsForApp(pending.AppPath, duration);
                 return;
             }
             activityLogger.LogDebug($"Processing Pending Connection for '{pending.AppPath}'. Decision: {decision}, Duration: {duration}, Trust Publisher: {trustPublisher}");

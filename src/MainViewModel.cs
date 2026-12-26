@@ -141,6 +141,16 @@ namespace MinimalFirewall
             ApplicationRules = [.. ApplicationRules.Where(r => !r.IsWsl), .. GetWslRules()];
         }
 
+        // Nobody waits for the answer to a question of a stopped bridge, and its entry would hide the next question.
+        public void RemoveUnansweredWslConnections()
+        {
+            foreach (var pending in PendingConnections.Where(p => p.IsWsl && WslBridges?.ForPath(p.AppPath) is not { IsRunning: true }).ToList())
+            {
+                PendingConnections.Remove(pending);
+                DashboardActionProcessed?.Invoke(pending, true);
+            }
+        }
+
         private IEnumerable<AggregatedRuleViewModel> GetWslRules() =>
             WslBridges?.All.SelectMany(GetWslRules) ?? [];
 
@@ -728,19 +738,15 @@ namespace MinimalFirewall
             }
         }
 
+        // False when opensnitchd did not get the change; the bridge refreshes the row.
+        public bool ApplyWslRuleChange(AggregatedRuleViewModel item, string action)
+        {
+            FirewallActionsService.ParseActionString(action, out Actions wslAction, out _);
+            return WslBridges?.Find(item.WslDistro)?.SetAction(item.WslRuleName, wslAction == Actions.Allow) == true;
+        }
+
         public void ApplyRuleChange(AggregatedRuleViewModel item, string action)
         {
-            if (item.IsWsl)
-            {
-                // OpenSnitch filters outbound connections only; the bridge refreshes the row.
-                FirewallActionsService.ParseActionString(action, out Actions wslAction, out Directions wslDirection);
-                if (wslDirection.HasFlag(Directions.Outgoing))
-                {
-                    WslBridges?.Find(item.WslDistro)?.SetAction(item.WslRuleName, wslAction == Actions.Allow);
-                }
-                return;
-            }
-
             var firstRule = item.UnderlyingRules.FirstOrDefault();
             if (firstRule == null || firstRule.HasDomainTag)
             {
@@ -814,10 +820,11 @@ namespace MinimalFirewall
         }
 
         // OpenSnitch rules live in WSL: delete them through the bridge, not Windows Firewall.
-        public void DeleteWslRule(AggregatedRuleViewModel rule)
+        public bool DeleteWslRule(AggregatedRuleViewModel rule)
         {
-            WslBridges?.Find(rule.WslDistro)?.Delete(rule.WslRuleName);
+            if (WslBridges?.Find(rule.WslDistro)?.Delete(rule.WslRuleName) != true) return false;
             AllAggregatedRules.RemoveAll(r => r == rule);
+            return true;
         }
 
         

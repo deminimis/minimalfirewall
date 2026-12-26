@@ -196,6 +196,7 @@ namespace MinimalFirewall
             {
                 if (IsHandleCreated && !IsDisposed) BeginInvoke(() =>
                 {
+                    _mainViewModel.RemoveUnansweredWslConnections();
                     _mainViewModel.MergeWslRules();
                     rulesControl1.ApplyRulesFilters();
                     applicationsControl1.RefreshApplications();
@@ -1074,14 +1075,15 @@ namespace MinimalFirewall
                 }
 
                 var newRule = wildcardDialog.NewRule;
-                if (newRule.IsIgnore)
+                // A WSL question is answered by the saved wildcard, not by a rule for the whole program.
+                if (newRule.IsIgnore || pending.IsWsl)
                 {
                     if (!await _mainViewModel.CreateWildcardRuleAsync(pending, newRule))
                     {
                         _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                         if (!IsDisposed && !Disposing)
                         {
-                            MessageBox.Show(this, "Could not save the wildcard Ignore rule.", "Wildcard rule not applied",
+                            MessageBox.Show(this, "Could not save the wildcard rule.", "Wildcard rule not applied",
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         }
                     }
@@ -1442,14 +1444,15 @@ namespace MinimalFirewall
 
             _mainViewModel.ClearRulesData();
 
-            foreach (var pending in _mainViewModel.PendingConnections.ToList())
+            // opensnitchd still waits for the answer to a WSL question.
+            foreach (var pending in _mainViewModel.PendingConnections.Where(p => !p.IsWsl).ToList())
             {
                 _eventListenerService.ClearPendingNotification(
                     pending.AppPath,
                     pending.Direction);
+                _mainViewModel.PendingConnections.Remove(pending);
             }
 
-            _mainViewModel.PendingConnections.Clear();
             _mainViewModel.SystemChanges.Clear();
             auditControl1.ApplySearchFilter();
             groupsControl1.ClearGroups();

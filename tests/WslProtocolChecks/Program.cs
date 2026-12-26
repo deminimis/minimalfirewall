@@ -65,6 +65,7 @@ string curl = OpenSnitchProtocol.RuleName("/usr/bin/curl");
 Check(curl.StartsWith("mfw-usr-bin-curl-", StringComparison.Ordinal), "a rule name must stay readable");
 Check(curl == OpenSnitchProtocol.RuleName("/usr/bin/curl"), "a rule name must be stable for the same program");
 Check(OpenSnitchProtocol.RuleName("/opt/App/run") != OpenSnitchProtocol.RuleName("/opt/app/run"), "programs differing by case must get different rules");
+Check(OpenSnitchProtocol.RuleName("/opt/" + new string('a', 400)).Length <= 250, "a rule name must fit in a file name");
 Check(OpenSnitchProtocol.RuleName("/usr/bin/foo_bar") != OpenSnitchProtocol.RuleName("/usr/bin/foo-bar"), "programs differing by punctuation must get different rules");
 
 foreach (var (version, nameTag, changeRule) in new[] { ("1.5.8", (byte)0x0A, (byte)7), ("1.6.9", (byte)0x12, (byte)10) })
@@ -75,6 +76,11 @@ foreach (var (version, nameTag, changeRule) in new[] { ("1.5.8", (byte)0x0A, (by
     Check(rule[0] == nameTag, "the rule name must use the field number of its version");
     Check(protocol.ReadRule(rule) == written, "a rule must survive a write and read round trip");
     Check(protocol.ReadRule(protocol.WriteRule(written with { Enabled = false })).Enabled == false, "a disabled rule must stay disabled");
+
+    Check(protocol.ReadRule(protocol.WriteRule(OpenSnitchProtocol.ProgramRule("/usr/bin/curl", "allow", "always"))).Sensitive, "a program rule must match the exact case of its path");
+    Check(!protocol.ReadRule([.. rule, .. Number(version == "1.5.8" ? 3 : 5, 1)]).Editable, "a rule with precedence must not be rewritten without it");
+    Check(!protocol.ReadRule(protocol.WriteRule(written with { OperatorType = "list" })).Editable, "a rule with several conditions must not be rewritten");
+    if (version != "1.5.8") Check(protocol.ReadRule([.. Number(1, 1_700_000_000), .. rule]).Editable, "a creation date must not prevent a change");
 
     // ui.proto ClientConfig sent on Subscribe: rules are repeated field 7, next to fields the bridge ignores.
     var other = written with { Name = "user-rule", Action = "allow", Duration = "until restart" };

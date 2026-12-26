@@ -344,7 +344,10 @@ namespace MinimalFirewall
                 {
                     return;
                 }
-                _mainViewModel.DeleteWslRule(selected);
+                if (!_mainViewModel.DeleteWslRule(selected))
+                {
+                    Messenger.MessageBox("OpenSnitch is not connected, so the rule was not deleted.", "WSL rules", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
                 ApplyRulesFilters();
                 return;
             }
@@ -622,11 +625,17 @@ namespace MinimalFirewall
             if (sender is not ToolStripMenuItem menuItem || menuItem.Tag?.ToString() is not string action) return;
 
             var selected = GetSelectedRules();
+            bool inboundOnly = action.Contains("(Inbound)", StringComparison.Ordinal), wslFailed = false;
             foreach (var item in selected)
             {
-                _mainViewModel.ApplyRuleChange(item, action);
+                if (!item.IsWsl) _mainViewModel.ApplyRuleChange(item, action);
+                else if (!inboundOnly) wslFailed |= !_mainViewModel.ApplyWslRuleChange(item, action);
             }
-            if (action.Contains("(Inbound)", StringComparison.Ordinal) && selected.Any(r => r.IsWsl))
+            if (wslFailed)
+            {
+                Messenger.MessageBox("Some WSL rules were not changed. OpenSnitch is not connected, or the rule has several conditions or options that can only be edited in OpenSnitch.", "WSL rules", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            if (inboundOnly && selected.Any(r => r.IsWsl))
             {
                 Messenger.MessageBox("OpenSnitch filters outbound connections only, so the selected WSL rules were not changed.", "WSL rules", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }

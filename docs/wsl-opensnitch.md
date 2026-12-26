@@ -52,6 +52,11 @@ Each distro has its own rules: blocking `curl` in Ubuntu does not block it in De
 
 Every filtered distro stays running while the setting is on.
 
+## Limits
+
+- OpenSnitch asks one question at a time per distro. While a question waits for your answer, other programs without a rule get the `DefaultAction` of `/etc/opensnitchd/default-config.json`, which is `allow`. Set it to `deny` to block them instead; they are then also blocked while Minimal Firewall is closed.
+- Rules with several conditions, a description or a precedence can be deleted here, but only edited in OpenSnitch.
+
 ## Troubleshooting
 
 | Symptom | What to do |

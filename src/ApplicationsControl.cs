@@ -708,6 +708,8 @@ public sealed class ApplicationsControl : UserControl
         _selectedFileExists = entry != null && File.Exists(entry.AppPath);
     }
 
+    private static bool IsWsl(ApplicationEntry entry) => entry.Attempts.Any(a => a.IsWsl) || entry.Rules.Any(r => r.IsWsl);
+
     private void UpdateActions()
     {
         bool hasApplication = !_busy && SelectedApplication != null;

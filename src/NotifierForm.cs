@@ -149,7 +149,7 @@ namespace MinimalFirewall
             AcceptButton = ignoreButton;
 
             SetupTempAllowMenu();
-            if (!SystemIcmpv6Rule.AppliesTo(pending))
+            if (!SystemIcmpv6Rule.AppliesTo(pending) && !pending.IsWsl)
                 SetupAllowMenu();
             SetupIgnoreMenu();
 
