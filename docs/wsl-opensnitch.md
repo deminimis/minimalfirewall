@@ -62,7 +62,7 @@ Every filtered distro stays running while the setting is on.
 | Symptom | What to do |
 |---|---|
 | "The OpenSnitch service is not running in ..." | Run `sudo systemctl enable --now opensnitch` in the distro named in the message. If it fails, `journalctl -u opensnitch -n 50` shows why. |
-| "OpenSnitch ... must be limited to ..." comes back after the command | `systemctl cat opensnitch` must show `mfw.conf`. The queue number depends on the distro name, so a copied or renamed distro needs the command again. |
+| "OpenSnitch ... must be limited to ..." comes back after the command | Paste the command in a terminal of the distro: PowerShell removes its quotes. `systemctl cat opensnitch` must show `mfw.conf`, and `/etc/opensnitchd/default-config.json` must contain neither `nftables` nor `ebpf`. The queue number depends on the distro name, so a copied or renamed distro needs the command again. |
 | "OpenSnitch ... is not supported" | `opensnitchd -version` must print 1.5.x or 1.6.x. Debian and Ubuntu package them. |
 | The filter is on but nothing is ever asked | Check that Lockdown Mode is on, that `Server.Address` in `/etc/opensnitchd/default-config.json` is `unix:///tmp/osui.sock`, and that OpenSnitch's own window (`opensnitch-ui`) is not running, because it uses the same socket. |
 | Filtering stopped after `wsl --shutdown` | Choose **Check again** in the message, which restarts the filter of every distro, or turn the setting off and on. |

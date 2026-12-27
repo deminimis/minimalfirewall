@@ -287,6 +287,8 @@ namespace MinimalFirewall
             }
 
             string? folder = Path.GetDirectoryName(exePath);
+            // Not a real folder: the rule must cover the whole distro and match on the program name.
+            if (Path.GetFileName(folder) == WslOpenSnitchBridge.UnknownFolder) folder = Path.GetDirectoryName(folder);
 
             for (int level = 0;
                  level < 3 && folder != null && VersionFolder.IsMatch(Path.GetFileName(folder));

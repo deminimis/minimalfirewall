@@ -42,6 +42,12 @@ if is_default != '1' or not version.startswith('1.5.'):
     if '-queue-num' not in start or start[start.index('-queue-num') + 1] != queue_number:
         print('ERROR queue', flush=True)
         sys.exit(1)
+    # With nftables or eBPF the daemon also asks about programs of other distros, under this distro's name.
+    with open('/etc/opensnitchd/default-config.json') as f:
+        config = json.load(f)
+    if config.get('Firewall') == 'nftables' or config.get('ProcMonitorMethod') == 'ebpf':
+        print('ERROR queue', flush=True)
+        sys.exit(1)
 if os.system('systemctl is-active --quiet opensnitch') != 0:
     print('ERROR service', flush=True)
     sys.exit(1)
@@ -212,7 +218,16 @@ reader()
 
         public string ToWindowsPath(string linuxPath) => ToWindowsPath(_distro, linuxPath);
 
-        public static string ToWindowsPath(string distro, string linuxPath) => $@"\\wsl.localhost\{distro}{linuxPath.Replace('/', '\\')}";
+        // opensnitchd sends the bare process name when it cannot read the executable path. This folder keeps such a
+        // name apart from a program at the root of the distro, so that ToLinuxPath can restore it.
+        public const string UnknownFolder = "(unknown path)";
+
+        public static string ToWindowsPath(string distro, string linuxPath) =>
+            $@"\\wsl.localhost\{distro}{(linuxPath.StartsWith('/') ? "" : $@"\{UnknownFolder}\")}{linuxPath.Replace('/', '\\')}";
+
+        // The distro of a \\wsl.localhost\<distro>\... path; null for other paths.
+        public static string? DistroOf(string windowsPath) =>
+            windowsPath.StartsWith(@"\\wsl.localhost\", StringComparison.OrdinalIgnoreCase) ? windowsPath.Split('\\')[3] : null;
 
         public List<WslRule> GetRules()
         {
@@ -289,9 +304,9 @@ reader()
         public string? ToLinuxPath(string windowsPath)
         {
             string prefix = $@"\\wsl.localhost\{_distro}\";
-            return windowsPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                ? "/" + windowsPath[prefix.Length..].Replace('\\', '/')
-                : null;
+            if (!windowsPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+            string path = windowsPath[prefix.Length..].Replace('\\', '/');
+            return path.StartsWith(UnknownFolder + "/", StringComparison.Ordinal) ? path[(UnknownFolder.Length + 1)..] : "/" + path;
         }
 
         // Allows or blocks a program, reusing its existing process.path rule if there is one.

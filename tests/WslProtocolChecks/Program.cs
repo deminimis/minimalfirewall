@@ -49,6 +49,18 @@ Check(debian.ToWindowsPath("/usr/bin/curl") == @"\\wsl.localhost\Debian\usr\bin\
 Check(debian.ToLinuxPath(@"\\wsl.localhost\Debian\usr\bin\curl") == "/usr/bin/curl", "a path must survive a round trip");
 Check(debian.ToLinuxPath(@"\\wsl.localhost\Debian-copy\usr\bin\curl") == null, "a path of another distro must not match");
 
+// Without an executable path opensnitchd sends the process name, which its rules also use.
+string unknown = debian.ToWindowsPath("cups-browsed");
+Check(unknown == @"\\wsl.localhost\Debian\(unknown path)\cups-browsed" && Path.GetFileName(unknown) == "cups-browsed", "a bare process name must not run into the distro name");
+Check(debian.ToLinuxPath(unknown) == "cups-browsed", "a bare process name must survive a round trip");
+Check(debian.ToLinuxPath(debian.ToWindowsPath("/init")) == "/init", "a program at the root must stay an absolute path");
+Check(WildcardRuleService.SuggestFolder(unknown) == @"\\wsl.localhost\Debian", "a wildcard for a bare process name must cover its distro");
+var origins = new[] { NotifierForm.GetOrigin(unknown, true), NotifierForm.GetOrigin(@"\\wsl.localhost\Ubuntu\usr\bin\curl", true),
+    NotifierForm.GetOrigin(@"C:\Distros\Old\rootfs\usr\bin\curl", false), NotifierForm.GetOrigin(@"C:\app.exe", false) };
+Check(origins.Select(o => o.Text).SequenceEqual(["WSL 2 - Debian", "WSL 2 - Ubuntu", "WSL 1", "Windows"]), "a popup must name where the program runs");
+Check(origins.Select(o => o.Color).Distinct().Count() == 4, "Windows, WSL 1, Debian and Ubuntu must have different colors");
+Check(NotifierForm.GetOrigin(@"\\wsl.localhost\Debian\home\me\app.exe", false).Text == "Windows", "a Windows program stored in a distro still runs in Windows");
+
 Check(OpenSnitchProtocol.MapDecision("Allow", default) == ("allow", "always"), "Allow must save a permanent allow rule");
 Check(OpenSnitchProtocol.MapDecision("Block", default) == ("deny", "always"), "Block must save a permanent deny rule");
 Check(OpenSnitchProtocol.MapDecision("TemporaryAllow", TimeSpan.FromMinutes(5)) == ("allow", "300s"), "a temporary allow must use an opensnitch duration");
