@@ -31,14 +31,15 @@ version = os.popen('opensnitchd -version 2>&1').read().strip()
 if not version.startswith(('1.5.', '1.6.')):
     print('ERROR version %s' % version, flush=True)
     sys.exit(1)
-# The default distro may keep the stock 1.5 service on queue 0. Other distros need their own queue, and the
-# eBPF monitor of 1.6 reports process ids of the whole virtual machine, which name other programs in the distro.
+# The default distro may keep the stock 1.5 service on queue 0, but not the queue of another distro.
+# Other distros need their own queue, and the eBPF monitor of 1.6 reports process ids of the whole virtual
+# machine, which name other programs in the distro.
 queue_number, is_default = sys.argv[1:3]
-if is_default != '1' or not version.startswith('1.5.'):
+start = os.popen('systemctl show -p ExecStart opensnitch').read().split()
+if is_default != '1' or not version.startswith('1.5.') or '-queue-num' in start:
     if not os.path.exists('/usr/sbin/iptables'):
         print('ERROR packages', flush=True)
         sys.exit(1)
-    start = os.popen('systemctl show -p ExecStart opensnitch').read().split()
     if '-queue-num' not in start or start[start.index('-queue-num') + 1] != queue_number:
         print('ERROR queue', flush=True)
         sys.exit(1)
