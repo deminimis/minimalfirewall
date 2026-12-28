@@ -1081,7 +1081,7 @@ namespace MinimalFirewall
                 if (!await _mainViewModel.CreateWildcardRuleAsync(pending, newRule))
                 {
                     _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
-                    if (!IsDisposed && !Disposing)
+                    if (!IsDisposed && !Disposing && !FirewallRuntime.IsRestartingElevated)
                     {
                         MessageBox.Show(this, "Could not save or apply the wildcard rule.", "Wildcard rule not applied",
                             MessageBoxButtons.OK, MessageBoxIcon.Warning);
