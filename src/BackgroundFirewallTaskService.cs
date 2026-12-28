@@ -111,7 +111,8 @@ namespace MinimalFirewall
         {
             if (!FirewallRuntime.CanQueueMutation())
             {
-                RecordOperationFailure(new UnauthorizedAccessException("Unlock Minimal Firewall, then retry the operation."));
+                if (!FirewallRuntime.IsRestartingElevated)
+                    RecordOperationFailure(new UnauthorizedAccessException("Unlock Minimal Firewall, then retry the operation."));
                 return false;
             }
             // IsAddingCompleted itself throws if Dispose() raced ahead; rely on catches.

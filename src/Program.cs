@@ -129,9 +129,9 @@ internal static class Program
         _writer = null;
     }
 
-    internal static void Relaunch(bool elevated)
+    internal static void Relaunch(bool elevated, bool tray)
     {
-        Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--replace-ui -tray")
+        Process.Start(new ProcessStartInfo(Environment.ProcessPath!, tray ? "--replace-ui -tray" : "--replace-ui")
         {
             UseShellExecute = true,
             Verb = elevated ? "runas" : "open"

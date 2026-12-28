@@ -355,6 +355,14 @@ internal static class Program
     {
         Assert(!FirewallRuntime.IsInitialized && !FirewallRuntime.IsPolicyOwner && !FirewallRuntime.UsesService, "Checks must start without an active runtime or service client.");
         Reject<UnauthorizedAccessException>(FirewallRuntime.EnsurePolicyWriter);
+        using (var queue = new BackgroundFirewallTaskService(null!, new UserActivityLogger(), null!, null!))
+        {
+            var task = new FirewallTask(FirewallTaskType.ApplyApplicationRule, new ApplyApplicationRulePayload { AppPaths = [], Action = "" });
+            Assert(!queue.EnqueueTask(task) && queue.TakeLastOperationFailure() is UnauthorizedAccessException, "A refused operation must be reported.");
+            FirewallRuntime.UnlockRequested = () => true;
+            Assert(!queue.EnqueueTask(task) && queue.TakeLastOperationFailure() == null, "Accepting Unlock must not end in an error.");
+            FirewallRuntime.UnlockRequested = null;
+        }
         Reject<UnauthorizedAccessException>(AdminTaskService.ResetFirewall);
         Reject<UnauthorizedAccessException>(() => AdminTaskService.SetAuditPolicy(true));
         Reject<UnauthorizedAccessException>(FirewallRuleService.DeleteallFirewallRules);

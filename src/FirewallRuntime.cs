@@ -14,6 +14,8 @@ internal static class FirewallRuntime
     internal static bool UsesService { get; private set; }
     internal static ServiceClient? Client { get; private set; }
     internal static Func<bool>? UnlockRequested { get; set; }
+    // The user accepted Unlock: this instance is closing, so the refused operation is not an error to report.
+    internal static bool IsRestartingElevated { get; private set; }
     internal static bool IsElevated
     {
         get
@@ -43,7 +45,7 @@ internal static class FirewallRuntime
     internal static bool CanQueueMutation()
     {
         if (UsesService || IsPolicyOwner) return true;
-        UnlockRequested?.Invoke();
+        IsRestartingElevated |= UnlockRequested?.Invoke() == true;
         return false;
     }
 }

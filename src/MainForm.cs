@@ -202,11 +202,11 @@ namespace MinimalFirewall
         private bool RequestUnlock()
         {
             if (_changingService) return false;
-            if (Messenger.MessageBox("Unlock Minimal Firewall with administrator privileges?", "Unlock", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            if (Messenger.MessageBox("Unlock Minimal Firewall with administrator privileges?\n\nIt restarts, then you can repeat the action.", "Unlock", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                 return false;
             try
             {
-                Program.Relaunch(elevated: true);
+                Program.Relaunch(elevated: true, tray: !Visible);
                 Application.Exit();
                 return true;
             }
@@ -306,7 +306,7 @@ namespace MinimalFirewall
             {
                 if (success || stoppedPortable)
                 {
-                    Program.Relaunch(elevated: false);
+                    Program.Relaunch(elevated: false, tray: !Visible);
                     Application.Exit();
                 }
                 _changingService = false;
