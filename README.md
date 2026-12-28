@@ -16,11 +16,13 @@ or install with <b>Winget</b> (<i>may be a version behind while waiting to be ap
 </br>
 
 #### Prerequisites
-If you don't have .NET 10 installed, you can download the desktop runtime from Microsoft [here](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (the .NET Desktop Runtime x64), or via Winget: `winget install Microsoft.DotNet.DesktopRuntime.10`
+Install the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) that matches your build: x64 for the standard download, or Arm64 for a native ARM64 build. The runtime is also available via Winget: `winget install Microsoft.DotNet.DesktopRuntime.10`.
 
 ## User Guide
 
 The program is designed to be intuitive. For a concise user guide, see the [wiki](https://github.com/deminimis/minimalfirewall/wiki/Minimal-Firewall-User-Guide).
+
+If Windows Update stalls or an app can't connect in Lockdown Mode, check **Applications → Reported blocked attempts (session)** even if you saw no popup. See [Troubleshoot a blocked connection](docs/applications-view.md#troubleshoot-a-blocked-connection) to find the Windows rule or filter that blocked it.
 
 ## Core Features
 
@@ -164,6 +166,8 @@ mise run build
 
 This installs the .NET 10 SDK and builds Release/x64. The task finds Visual Studio MSBuild on PATH or through `vswhere`. Full-framework MSBuild is required to generate the Windows Firewall COM reference; `dotnet build` cannot perform that step.
 
+To publish a native Windows ARM64 build, run `mise run publish-arm64`. The single-file executable is written to `artifacts/publish-arm64/MinimalFirewall.exe` and requires the ARM64 .NET 10 Desktop Runtime.
+
 #### Step 1: Clone this repo
 * When you open up Visual Studio, click clone the repo if you haven't already.
 
@@ -182,7 +186,7 @@ _____
 * In Solution Explorer, expand the MinimalFirewall project, then expand Dependencies > COM. You should see NetFwTypeLib. If it has a yellow warning icon, right-click it and select "Remove". Then, right-click on Dependencies and select Add COM Reference....In the list, find and check the box for "NetFwTypeLib". 
 
 #### Step 5: Build
-* Set configuration manager to x64, and build. 
+* In Configuration Manager, select x64 or ARM64 and build.
 
 
 

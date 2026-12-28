@@ -126,6 +126,7 @@ namespace MinimalFirewall
             {
                 FileName = fileName,
                 Arguments = arguments,
+                WorkingDirectory = Environment.SystemDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,
@@ -261,6 +262,18 @@ namespace MinimalFirewall
 
     public static class ProcessHelper
     {
+        internal static string WindowsPowerShellPath { get; } = Path.Combine(
+            Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+
+        // Both PowerShell helpers use inbox modules. Keep autoloading out of user-writable folders.
+        internal const string UseBuiltInPowerShellModules = "$env:PSModulePath = $PSHOME + '\\Modules'; ";
+
+        internal static void ShowInExplorer(string path)
+        {
+            string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            Process.Start(explorer, $"/select, \"{path}\"");
+        }
+
         public static void RunHiddenCommand(string fileName, string arguments, out string output, out string error)
         {
             string safePath = Path.IsPathRooted(fileName) ? fileName : Path.Combine(Environment.SystemDirectory, fileName);
@@ -270,6 +283,7 @@ namespace MinimalFirewall
             {
                 FileName = safePath,
                 Arguments = arguments,
+                WorkingDirectory = Environment.SystemDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,

@@ -158,6 +158,7 @@ internal sealed class ServiceEngine : IDisposable
         _runStop = runStop;
         runStop.ThrowIfCancellationRequested();
         _actions.CleanupTemporaryRulesOnStartup();
+        _actions.RepairLegacyUwpRulesOnStartup(); // Failures are logged there.
         if (MainViewModel.IsLockedDown)
         {
             _listener.EnableAuditing();
@@ -206,10 +207,8 @@ internal sealed class ServiceEngine : IDisposable
     private ServiceState GetState(PipePeer peer)
     {
         var snapshot = _notifications.Snapshot(peer);
-        int dropped = (int)Math.Min(int.MaxValue, (long)snapshot.Dropped
-            + (peer.IsAdministratorAccount ? _listener.DroppedEventCount : 0));
         return new() { LockedDown = MainViewModel.IsLockedDown, Policy = MachinePolicy.Read(_settings),
-            Pending = snapshot.Pending, DroppedNotifications = dropped,
+            Pending = snapshot.Pending, DroppedNotifications = snapshot.Dropped,
             InstanceId = _instanceId, Revision = snapshot.Revision, RulesRevision = Interlocked.Read(ref _rulesRevision) };
     }
 

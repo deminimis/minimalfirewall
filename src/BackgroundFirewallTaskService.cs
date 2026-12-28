@@ -88,6 +88,10 @@ namespace MinimalFirewall
         internal Task<bool> AddWildcardRuleAsync(WildcardRule rule) =>
             EnqueueAndWaitAsync(FirewallTaskType.AddWildcardRule, rule, "Saving wildcard definition...");
 
+        // Unlike EnqueueAndWaitAsync, throws the import's own error so the caller can show it.
+        internal Task ImportRulesAsync(ImportRulesPayload payload, CancellationToken token = default) =>
+            ExecuteTaskAsync(new FirewallTask(FirewallTaskType.ImportRules, payload, "Importing firewall rules..."), token);
+
         private async Task<bool> EnqueueAndWaitAsync(FirewallTaskType taskType, object payload, string description)
         {
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -233,7 +237,6 @@ namespace MinimalFirewall
             catch (COMException comEx)
             {
                 failure = comEx;
-                RecordOperationFailure(comEx);
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}-COM",
                     comEx);
@@ -241,7 +244,6 @@ namespace MinimalFirewall
             catch (InvalidComObjectException invComEx)
             {
                 failure = invComEx;
-                RecordOperationFailure(invComEx);
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}-InvalidCOM",
                     invComEx);
@@ -249,7 +251,6 @@ namespace MinimalFirewall
             catch (Exception ex)
             {
                 failure = ex;
-                RecordOperationFailure(ex);
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}",
                     ex);
@@ -261,7 +262,9 @@ namespace MinimalFirewall
                 int queueCount = SafeQueueCount();
 
                 // A wildcard can add some concrete rules before a later rule fails.
-                if (task.TaskType == FirewallTaskType.ApplyWildcardMatch ||
+                if (task.TaskType is FirewallTaskType.ApplyWildcardMatch or FirewallTaskType.ImportRules ||
+                    (failure != null && task.TaskType is FirewallTaskType.ApplyApplicationRule or
+                        FirewallTaskType.ApplyServiceRule or FirewallTaskType.ApplyUwpRule or FirewallTaskType.ProcessPendingConnection) ||
                     (result.RequiresCacheInvalidation && queueCount == 0))
                 {
                     _dataService.InvalidateRuleCache();
@@ -271,6 +274,11 @@ namespace MinimalFirewall
                 if (result.RequiresWildcardRefresh)
                 {
                     SafeInvoke(WildcardRulesChanged);
+                }
+
+                if (failure != null && (task.TaskType != FirewallTaskType.ImportRules || task.Completion == null))
+                {
+                    RecordOperationFailure(failure);
                 }
 
                 SafeInvoke(QueueCountChanged, queueCount);
@@ -399,7 +407,8 @@ namespace MinimalFirewall
                     p => _actionsService.CreateAdvancedRule(
                         p.ViewModel,
                         p.InterfaceTypes,
-                        p.IcmpTypesAndCodes),
+                        p.IcmpTypesAndCodes,
+                        p.RequireExactRule),
                     TaskResult.CacheOnly),
 
                             [FirewallTaskType.EditAdvancedRule] =
@@ -469,7 +478,9 @@ namespace MinimalFirewall
                 [FirewallTaskType.RemoveWildcardDefinitionOnly] = new ActionHandler<DeleteWildcardRulePayload>(
                 p => _actionsService.RemoveWildcardDefinitionOnly(p.Wildcard), TaskResult.WildcardOnly),
                 [FirewallTaskType.DeleteallFirewallRules] = new ActionHandler<object>(
-                    _ => _actionsService.DeleteallFirewallRules(), TaskResult.CacheOnly)
+                    _ => _actionsService.DeleteallFirewallRules(), TaskResult.CacheOnly),
+                [FirewallTaskType.ImportRules] = new ActionHandler<ImportRulesPayload>(
+                 p => _actionsService.ImportRules(p.JsonContent, p.Replace), new TaskResult(true, true))
             };
             return map;
         }

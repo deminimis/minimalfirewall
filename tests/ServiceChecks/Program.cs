@@ -366,15 +366,16 @@ internal static class Program
         Reject<UnauthorizedAccessException>(AdminTaskService.ResetFirewall);
         Reject<UnauthorizedAccessException>(() => AdminTaskService.SetAuditPolicy(true));
         Reject<UnauthorizedAccessException>(FirewallRuleService.DeleteallFirewallRules);
-        foreach (string method in new[] { nameof(FirewallRuleService.CreateRule), nameof(FirewallRuleService.SetDefaultOutboundAction) })
+        // Reflection avoids a reference to the embedded firewall interop types.
+        foreach (string method in new[] { nameof(FirewallRuleService.CreateRule), nameof(FirewallRuleService.ApplyFirewallProfiles), nameof(FirewallRuleService.AddRuleBatch) })
         {
-            var target = typeof(FirewallRuleService).GetMethod(method)!;
-            object? argument = target.GetParameters()[0].ParameterType.IsEnum
-                ? Enum.ToObject(target.GetParameters()[0].ParameterType, 1) : null;
-            try { target.Invoke(null, [argument, .. target.GetParameters().Skip(1).Select(p => p.DefaultValue)]); }
+            var target = typeof(FirewallRuleService).GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+                .Single(m => m.Name == method && m.GetParameters().Skip(1).All(p => p.HasDefaultValue));
+            try { target.Invoke(null, [null, .. target.GetParameters().Skip(1).Select(p => p.DefaultValue)]); }
             catch (TargetInvocationException ex) when (ex.InnerException is UnauthorizedAccessException) { continue; }
             throw new InvalidOperationException($"{method} reached COM without a policy owner.");
         }
+        Reject<UnauthorizedAccessException>(() => FirewallRuleService.DeleteTemporaryRules([], includeLegacy: true));
 
         // Simulate initialized read-only mode without querying SCM or connecting to a real service.
         typeof(FirewallRuntime).GetProperty(nameof(FirewallRuntime.IsInitialized), BindingFlags.Static | BindingFlags.NonPublic)!.SetValue(null, true);

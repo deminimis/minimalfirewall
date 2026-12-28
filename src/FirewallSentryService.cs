@@ -4,10 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using MinimalFirewall.TypedObjects;
 using System.Collections.Generic;
-using System.Linq;
-using System.Collections.Concurrent;
 using System;
 using System.Threading;
+using NetFwTypeLib;
 
 namespace MinimalFirewall
 {
@@ -19,15 +18,21 @@ namespace MinimalFirewall
         private bool _isStarted = false;
 
         // Lightweight incremental queue
-        private readonly ConcurrentQueue<(string Name, ChangeType Type)> _pendingChanges = new();
+        private readonly object _scanLock = new();
+        private readonly Queue<(string Name, ChangeType Type)> _pendingChanges = new();
         private bool _isFirstScan = true;
+        private int _baselineVersion;
 
         public event Action? RuleSetChanged;
 
         public void ResetBaseline()
         {
-            _isFirstScan = true;
-            _pendingChanges.Clear();
+            lock (_scanLock)
+            {
+                _isFirstScan = true;
+                _pendingChanges.Clear();
+                _baselineVersion++;
+            }
         }
 
         public FirewallSentryService(
@@ -119,7 +124,10 @@ namespace MinimalFirewall
                     _ => ChangeType.Modified
                 };
 
-                _pendingChanges.Enqueue((ruleName, type));
+                lock (_scanLock)
+                {
+                    _pendingChanges.Enqueue((ruleName, type));
+                }
                 RuleSetChanged?.Invoke();
             }
             catch (Exception ex)
@@ -128,85 +136,102 @@ namespace MinimalFirewall
             }
         }
 
-        public List<FirewallRuleChange> CheckForChanges(IProgress<int>? progress = null, CancellationToken token = default)
-            => CheckForChanges(out _, progress, token);
-
-        // isBaseline reports a full scan, whose result replaces the known rule list instead of updating it.
-        public List<FirewallRuleChange> CheckForChanges(out bool isBaseline, IProgress<int>? progress = null, CancellationToken token = default)
+        internal (List<FirewallRuleChange> Changes, bool IsBaseline) CheckForChanges(IProgress<int>? progress)
         {
-            var changes = new List<FirewallRuleChange>();
-            isBaseline = _isFirstScan;
-            // Baseline load: fetch all rules
-            // Afterwards, ONLY process the specific rules caught by WMI event queue
-            if (isBaseline)
+            int version;
+            bool fullScan;
+            (string Name, ChangeType Type)[] events = [];
+            lock (_scanLock)
             {
-                changes = PerformFullBaselineScan(progress, token);
-                _isFirstScan = false;
-                return changes;
+                version = _baselineVersion;
+                fullScan = _isFirstScan;
+                if (!fullScan)
+                {
+                    events = _pendingChanges.ToArray();
+                    _pendingChanges.Clear();
+                }
             }
 
-            // Incremental event processing
-            int processed = 0;
-            int total = _pendingChanges.Count;
-
-            while (_pendingChanges.TryDequeue(out var changeEvent))
+            if (fullScan)
             {
-                if (token.IsCancellationRequested)
+                var baseline = PerformFullBaselineScan(progress);
+                lock (_scanLock)
                 {
-                    break;
-                }
-
-                processed++;
-                progress?.Report(total > 0 ? (processed * 100) / total : 100);
-
-                
-                if (changeEvent.Type == ChangeType.Deleted)
-                {
-                    changes.Add(new FirewallRuleChange
+                    if (_baselineVersion == version)
                     {
-                        Type = ChangeType.Deleted,
-                        Rule = new AdvancedRuleViewModel { Name = changeEvent.Name }
-                    });
-                    continue;
+                        _isFirstScan = false;
+                    }
                 }
+                return (baseline, true);
+            }
 
-                // Look up single rule safely (COM throws exceptions if rule is missing/deleted quickly)
-                NetFwTypeLib.INetFwRule2? comRule = null;
-                try
-                {
-                    comRule = FirewallRuleService.GetRuleByName(changeEvent.Name);
-                }
-                catch (FileNotFoundException)
-                {
-                    // Race condition (WMI report change, COM says doesn't exist)
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"[SENTRY ERROR] COM Lookup failed for {changeEvent.Name}: {ex.Message}");
-                }
+            return (ReadIncrementalChanges(events, progress), false);
+        }
 
-                if (comRule != null)
+        private List<FirewallRuleChange> ReadIncrementalChanges(
+            (string Name, ChangeType Type)[] events, IProgress<int>? progress)
+        {
+            var changes = new List<FirewallRuleChange>(events.Length);
+            INetFwPolicy2? policy = null;
+            INetFwRules? rules = null;
+            try
+            {
+                for (int i = 0; i < events.Length; i++)
                 {
+                    var changeEvent = events[i];
+                    progress?.Report((i * 100) / events.Length);
+                    if (changeEvent.Type == ChangeType.Deleted)
+                    {
+                        changes.Add(new FirewallRuleChange
+                        {
+                            Type = ChangeType.Deleted,
+                            Rule = new AdvancedRuleViewModel { Name = changeEvent.Name }
+                        });
+                        continue;
+                    }
+
+                    INetFwRule2? comRule = null;
                     try
                     {
-                        var ruleVm = FirewallDataService.CreateAdvancedRuleViewModel(comRule);
-                        var changeObj = new FirewallRuleChange
+                        policy ??= FirewallRuleService.GetLocalPolicy();
+                        rules ??= policy?.Rules;
+                        comRule = rules?.Item(changeEvent.Name) as INetFwRule2;
+                        if (comRule == null)
                         {
-                            Type = changeEvent.Type,
-                            Rule = ruleVm
-                        };
+                            continue;
+                        }
 
+                        var ruleVm = FirewallDataService.CreateAdvancedRuleViewModel(comRule);
+                        var changeObj = new FirewallRuleChange { Type = changeEvent.Type, Rule = ruleVm };
                         EnrichWithPublisher(changeObj, ruleVm.ApplicationName);
                         changes.Add(changeObj);
                     }
+                    catch (FileNotFoundException)
+                    {
+                        Debug.WriteLine($"[SENTRY WARN] Rule '{changeEvent.Name}' no longer exists.");
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.WriteLine($"[SENTRY ERROR] Could not read rule '{changeEvent.Name}': {ex.Message}");
+                    }
                     finally
                     {
-                        Marshal.ReleaseComObject(comRule);
+                        if (comRule != null)
+                        {
+                            Marshal.ReleaseComObject(comRule);
+                        }
                     }
                 }
-                else if (changeEvent.Type != ChangeType.Deleted)
+            }
+            finally
+            {
+                if (rules != null)
                 {
-                    System.Diagnostics.Debug.WriteLine($"[SENTRY WARN] Dropped {changeEvent.Type} event for '{changeEvent.Name}': COM rule could not be fetched.");
+                    Marshal.ReleaseComObject(rules);
+                }
+                if (policy != null)
+                {
+                    Marshal.ReleaseComObject(policy);
                 }
             }
 
@@ -214,7 +239,7 @@ namespace MinimalFirewall
             return changes;
         }
 
-        private List<FirewallRuleChange> PerformFullBaselineScan(IProgress<int>? progress, CancellationToken token)
+        private List<FirewallRuleChange> PerformFullBaselineScan(IProgress<int>? progress)
         {
             var changes = new List<FirewallRuleChange>();
             var policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
@@ -223,26 +248,21 @@ namespace MinimalFirewall
                 return changes;
             }
 
-            var firewallPolicy = (NetFwTypeLib.INetFwPolicy2?)Activator.CreateInstance(policyType);
-            if (firewallPolicy?.Rules == null)
-            {
-                return changes;
-            }
-
-            var comRules = firewallPolicy.Rules;
+            var firewallPolicy = (INetFwPolicy2?)Activator.CreateInstance(policyType);
+            INetFwRules? comRules = null;
             try
             {
+                comRules = firewallPolicy?.Rules;
+                if (comRules == null)
+                {
+                    return changes;
+                }
                 int totalRules = comRules.Count;
                 if (totalRules == 0) { progress?.Report(100); return changes; }
 
                 int processedRules = 0;
-                foreach (NetFwTypeLib.INetFwRule2 rule in comRules)
+                foreach (INetFwRule2 rule in comRules)
                 {
-                    if (token.IsCancellationRequested)
-                    {
-                        break;
-                    }
-
                     processedRules++;
                     progress?.Report((processedRules * 100) / totalRules);
 

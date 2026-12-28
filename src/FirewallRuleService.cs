@@ -48,7 +48,10 @@ namespace MinimalFirewall
             }
         }
 
-        public static List<T> GetAllRulesMapped<T>(Func<INetFwRule2, T> mapper)
+        public static List<T> GetAllRulesMapped<T>(Func<INetFwRule2, T> mapper) =>
+            GetAllRulesMapped(mapper, requireCompleteRead: false);
+
+        private static List<T> GetAllRulesMapped<T>(Func<INetFwRule2, T> mapper, bool requireCompleteRead)
         {
             var mappedList = new List<T>();
             INetFwPolicy2? firewallPolicy = null;
@@ -61,6 +64,10 @@ namespace MinimalFirewall
 
                 if (comRules == null)
                 {
+                    if (requireCompleteRead)
+                    {
+                        throw new InvalidOperationException("Windows Firewall rules collection is unavailable.");
+                    }
                     return mappedList;
                 }
 
@@ -75,7 +82,7 @@ namespace MinimalFirewall
                     {
                         mappedList.Add(mapper(rule));
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (!requireCompleteRead)
                     {
                         Debug.WriteLine(
                             $"[WARN] GetAllRulesMapped: Failed to map firewall rule: {ex.Message}");
@@ -116,12 +123,13 @@ namespace MinimalFirewall
             public List<FirewallRuleSnapshot> ExistingRules { get; init; } = [];
         }
 
-        private sealed record FirewallRuleSnapshot
+        internal sealed record FirewallRuleSnapshot
         {
             public string Name { get; init; } = string.Empty;
             public string Description { get; init; } = string.Empty;
             public string ApplicationName { get; init; } = string.Empty;
             public string ServiceName { get; init; } = string.Empty;
+            public string LocalAppPackageId { get; init; } = string.Empty;
             public int Protocol { get; init; }
             public string LocalPorts { get; init; } = string.Empty;
             public string RemotePorts { get; init; } = string.Empty;
@@ -134,8 +142,186 @@ namespace MinimalFirewall
             public int Profiles { get; init; }
             public string Grouping { get; init; } = string.Empty;
             public string InterfaceTypes { get; init; } = string.Empty;
+            public string[] Interfaces { get; init; } = [];
             public bool EdgeTraversal { get; init; }
+            public int EdgeTraversalOptions { get; init; }
+            public string LocalUserOwner { get; init; } = string.Empty;
+            public string LocalUserAuthorizedList { get; init; } = string.Empty;
+            public string RemoteUserAuthorizedList { get; init; } = string.Empty;
+            public string RemoteMachineAuthorizedList { get; init; } = string.Empty;
+            public int SecureFlags { get; init; }
         }
+
+        private static readonly object RuleBatchLock = new();
+
+        internal static void ApplyDecisionRules(IReadOnlyList<FirewallRuleSnapshot> requested, bool replace = true)
+        {
+            ApplyRuleBatch(requested, "Decision", replace ? (existing, replacement) =>
+                IsDecisionRule(existing, replacement) &&
+                AreRulesDuplicateSettingsEqual(existing, replacement with
+                {
+                    Description = existing.Description,
+                    Grouping = existing.Grouping,
+                    Action = existing.Action,
+                    Enabled = existing.Enabled
+                }) : null);
+        }
+
+        private static bool IsDecisionRule(FirewallRuleSnapshot existing, FirewallRuleSnapshot replacement)
+        {
+            if ((!existing.Grouping.Equals(MFWConstants.MainRuleGroup, StringComparison.OrdinalIgnoreCase) &&
+                 !existing.Grouping.Equals("Minimal Firewall", StringComparison.OrdinalIgnoreCase)) ||
+                !existing.Name.StartsWith("MFW - ", StringComparison.OrdinalIgnoreCase) ||
+                 existing.Name.StartsWith(TemporaryFirewallRule.Prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            if (FirewallPackageScope.IsTagged(replacement.Description))
+            {
+                return existing.Description == replacement.Description;
+            }
+            if (existing.Description.StartsWith(MFWConstants.AutoAllowPublisherPrefix, StringComparison.OrdinalIgnoreCase) ||
+                existing.Description.StartsWith("Replaced application-wide by Minimal Firewall: ", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (existing.Description is not ("" or "N/A"))
+            {
+                return false;
+            }
+
+            // Older basic decisions have no marker; distinguish their generated names
+            // from advanced rules in the same group with an empty description.
+            if (replacement.ServiceName.Length != 0)
+            {
+                return IsRuleNameVariant(existing.Name, replacement.Name);
+            }
+            string appName = $"MFW - {Path.GetFileNameWithoutExtension(replacement.ApplicationName)}";
+            string direction = replacement.Direction == NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN ? "Inbound" : "Outbound";
+            return IsRuleNameVariant(existing.Name, appName) || IsRuleNameVariant(existing.Name, $"{appName} - {direction}");
+        }
+
+        private static bool IsRuleNameVariant(string name, string baseName) =>
+            name.Equals(baseName, StringComparison.OrdinalIgnoreCase) ||
+            (name.StartsWith(baseName + " (", StringComparison.OrdinalIgnoreCase) && name.EndsWith(')') &&
+             int.TryParse(name.AsSpan(baseName.Length + 2, name.Length - baseName.Length - 3), out _));
+
+        internal static void AddRuleBatch(IReadOnlyList<FirewallRuleSnapshot> requested) =>
+            ApplyRuleBatch(requested, "Create");
+
+        internal static void ImportRuleBatch(
+            IReadOnlyList<FirewallRuleSnapshot> requested,
+            Func<string, bool> preserveRule,
+            bool replace,
+            Action saveWildcardRules)
+        {
+            ApplyRuleBatch(requested, "Import",
+                replaceEntireScope: replace ? existing => IsMinimalFirewallRule(existing) && !preserveRule(existing.Name) : null,
+                commit: saveWildcardRules);
+        }
+
+        private static void ApplyRuleBatch(
+            IReadOnlyList<FirewallRuleSnapshot> requested,
+            string operation,
+            Func<FirewallRuleSnapshot, FirewallRuleSnapshot, bool>? shouldReplace = null,
+            Action? commit = null,
+            Func<FirewallRuleSnapshot, bool>? replaceEntireScope = null)
+        {
+            FirewallRuntime.EnsurePolicyWriter();
+            lock (RuleBatchLock)
+            {
+                if (requested.Count == 0 && replaceEntireScope == null)
+                {
+                    commit?.Invoke();
+                    return;
+                }
+                var existing = ReadPolicySnapshots();
+                var originals = existing.Where(rule => replaceEntireScope?.Invoke(rule) == true ||
+                    requested.Any(replacement => shouldReplace?.Invoke(rule, replacement) == true)).ToList();
+                var names = existing.Select(rule => rule.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var additions = new List<FirewallRuleSnapshot>();
+                var kept = new List<FirewallRuleSnapshot>();
+
+                foreach (var replacement in requested)
+                {
+                    // Keep an exact copy in place, including on retry after a name collision.
+                    var matching = existing.Find(rule =>
+                        IsRuleNameVariant(rule.Name, replacement.Name) &&
+                        AreRulesDuplicateSettingsEqual(rule, replacement));
+                    if (matching != null)
+                    {
+                        originals.Remove(matching);
+                        kept.Add(matching);
+                        continue;
+                    }
+
+                    if (additions.Any(rule => IsRuleNameVariant(rule.Name, replacement.Name) &&
+                        AreRulesDuplicateSettingsEqual(rule, replacement)))
+                    {
+                        continue;
+                    }
+
+                    string name = replacement.Name;
+                    for (int suffix = 2; !names.Add(name); suffix++)
+                    {
+                        name = $"{replacement.Name} ({suffix})";
+                    }
+                    var addition = replacement with { Name = name };
+                    ValidateSnapshotCanBeCreated(addition);
+                    additions.Add(addition);
+                }
+
+                foreach (var original in originals)
+                {
+                    ValidateSnapshotCanBeCreated(original);
+                }
+
+                var created = new List<FirewallRuleSnapshot>();
+                try
+                {
+                    foreach (var addition in additions)
+                    {
+                        CreateRuleFromSnapshot(addition, checkForDuplicate: false);
+                        created.Add(addition);
+                    }
+
+                    var live = ReadPolicySnapshots().ToLookup(rule => rule.Name, StringComparer.OrdinalIgnoreCase);
+                    foreach (var addition in created)
+                    {
+                        if (!SnapshotCollectionsMatchExactly([addition], live[addition.Name].ToList()))
+                        {
+                            throw new InvalidOperationException($"Windows Firewall did not retain rule '{addition.Name}'.");
+                        }
+                    }
+                    foreach (var rule in kept)
+                    {
+                        if (!live[rule.Name].Any(candidate => AreRulesExactlyEqual(rule, candidate)))
+                        {
+                            throw new InvalidOperationException($"Windows Firewall rule '{rule.Name}' changed during the operation.");
+                        }
+                    }
+
+                    RemoveSnapshotsTransactionally(originals, operation, commit);
+                }
+                catch (Exception writeError)
+                {
+                    try
+                    {
+                        RemoveSnapshotsTransactionally(created, operation + "Rollback");
+                    }
+                    catch (Exception rollbackError)
+                    {
+                        throw new InvalidOperationException(
+                            $"{writeError.Message} Could not roll back the new rules: {rollbackError.Message}",
+                            new AggregateException(writeError, rollbackError));
+                    }
+                    throw;
+                }
+            }
+        }
+
+        private static List<FirewallRuleSnapshot> ReadPolicySnapshots() =>
+            GetAllRulesMapped(CreateRuleSnapshot, requireCompleteRead: true);
 
         public static List<INetFwRule2> GetAllRules()
         {
@@ -437,6 +623,14 @@ namespace MinimalFirewall
                             return false;
                         }
 
+                        if (FirewallPackageScope.IsTagged(currentSnapshot.Description) &&
+                            string.IsNullOrWhiteSpace(updatedRule.LocalAppPackageId) &&
+                            !FirewallPackageScope.IsTagged(updatedRule.Description))
+                        {
+                            errorMessage = "This UWP rule must retain its package identity. Recreate it for the intended app before editing it.";
+                            return false;
+                        }
+
                         Type? firewallRuleType =
                             Type.GetTypeFromProgID("HNetCfg.FWRule");
 
@@ -647,6 +841,7 @@ namespace MinimalFirewall
                     NormalizeRulePath(viewModel.ApplicationName),
                     StringComparison.OrdinalIgnoreCase) &&
                 EqualText(snapshot.ServiceName, viewModel.ServiceName) &&
+                EqualText(snapshot.LocalAppPackageId, viewModel.LocalAppPackageId) &&
                 snapshot.Protocol == viewModel.Protocol &&
                 EqualText(snapshot.LocalPorts, viewModel.LocalPorts) &&
                 EqualText(snapshot.RemotePorts, viewModel.RemotePorts) &&
@@ -720,6 +915,8 @@ namespace MinimalFirewall
             INetFwRule2 rule,
             AdvancedRuleViewModel viewModel)
         {
+            FirewallPackageScope.Apply(rule, viewModel.LocalAppPackageId, viewModel.Description,
+                viewModel.Type == RuleType.UWP);
             rule.Name = NormalizeRuleText(viewModel.Name);
             rule.Description =
                 NormalizeRuleText(viewModel.Description);
@@ -1327,7 +1524,7 @@ namespace MinimalFirewall
         }
 
         private static void CreateRuleFromSnapshot(
-            FirewallRuleSnapshot snapshot)
+            FirewallRuleSnapshot snapshot, bool checkForDuplicate = true)
         {
             FirewallRuntime.EnsurePolicyWriter();
             Type? ruleType = Type.GetTypeFromProgID("HNetCfg.FWRule");
@@ -1347,7 +1544,7 @@ namespace MinimalFirewall
                 passedToCreateRule = true;
 
                 // CreateRule releases the COM rule in its finally block.
-                CreateRule(rule);
+                CreateRule(rule, requireExactRule: true, checkForDuplicate);
                 rule = null;
             }
             finally
@@ -1387,7 +1584,27 @@ namespace MinimalFirewall
                 string.IsNullOrWhiteSpace(snapshot.InterfaceTypes)
                     ? "All"
                     : snapshot.InterfaceTypes;
-            rule.EdgeTraversal = snapshot.EdgeTraversal;
+            if (snapshot.Interfaces.Length != 0)
+            {
+                rule.Interfaces = snapshot.Interfaces;
+            }
+            if (snapshot.EdgeTraversalOptions != 0)
+            {
+                rule.EdgeTraversalOptions = snapshot.EdgeTraversalOptions;
+            }
+            else
+            {
+                rule.EdgeTraversal = snapshot.EdgeTraversal;
+            }
+            FirewallPackageScope.Apply(rule, snapshot.LocalAppPackageId, description: null);
+            if (rule is INetFwRule3 secureRule)
+            {
+                if (snapshot.LocalUserOwner.Length != 0) secureRule.LocalUserOwner = snapshot.LocalUserOwner;
+                if (snapshot.LocalUserAuthorizedList.Length != 0) secureRule.LocalUserAuthorizedList = snapshot.LocalUserAuthorizedList;
+                if (snapshot.RemoteUserAuthorizedList.Length != 0) secureRule.RemoteUserAuthorizedList = snapshot.RemoteUserAuthorizedList;
+                if (snapshot.RemoteMachineAuthorizedList.Length != 0) secureRule.RemoteMachineAuthorizedList = snapshot.RemoteMachineAuthorizedList;
+                if (snapshot.SecureFlags != 0) secureRule.SecureFlags = snapshot.SecureFlags;
+            }
 
             if (snapshot.Protocol is 6 or 17)
             {
@@ -1504,38 +1721,6 @@ namespace MinimalFirewall
             };
         }
 
-        public static void SetDefaultOutboundAction(NET_FW_ACTION_ action)
-        {
-            FirewallRuntime.EnsurePolicyWriter();
-            INetFwPolicy2? firewallPolicy = null;
-
-            try
-            {
-                firewallPolicy = GetLocalPolicy();
-
-                foreach (var (profile, _, _) in _profiles)
-                {
-                    try
-                    {
-                        firewallPolicy.set_DefaultOutboundAction(profile, action);
-                    }
-                    catch (COMException ex)
-                    {
-                        Debug.WriteLine(
-                            $"[ERROR] SetDefaultOutboundAction ({profile}): " +
-                            $"0x{ex.HResult:X8}. {ex.Message}");
-                    }
-                }
-            }
-            finally
-            {
-                if (firewallPolicy != null)
-                {
-                    Marshal.ReleaseComObject(firewallPolicy);
-                }
-            }
-        }
-
         public static List<string> GetRuleNamesByPathAndDirection(string appPath, NET_FW_RULE_DIRECTION_ direction)
         {
             var rules = GetRulesByPathAndDirection(appPath, direction);
@@ -1619,107 +1804,146 @@ namespace MinimalFirewall
             (NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PUBLIC, "Public", "PublicProfile"),
         ];
 
-        // Names of the profiles whose default outbound action is not 'expected', either in the
-        // local policy (the write failed silently) or because a Group Policy value overrides it.
-        public static List<string> GetProfilesNotMatchingOutbound(
-    NET_FW_ACTION_ expected)
-        {
-            var mismatched = new List<string>();
-            INetFwPolicy2? firewallPolicy = null;
+        internal readonly record struct FirewallProfileState(
+            NET_FW_PROFILE_TYPE2_ Type,
+            string Name,
+            string PolicyKey,
+            bool Enabled,
+            NET_FW_ACTION_ OutboundAction);
 
+        internal static FirewallProfileState[] ReadFirewallProfiles()
+        {
+            var policy = GetLocalPolicy();
             try
             {
-                firewallPolicy = GetLocalPolicy();
+                return [.. _profiles.Select(profile => new FirewallProfileState(
+                    profile.Type,
+                    profile.Name,
+                    profile.PolicyKey,
+                    policy.FirewallEnabled[profile.Type],
+                    policy.DefaultOutboundAction[profile.Type]))];
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(policy);
+            }
+        }
 
-                foreach (var (type, name, policyKey) in _profiles)
+        internal static void ApplyFirewallProfiles(
+            IEnumerable<FirewallProfileState> profiles)
+        {
+            FirewallRuntime.EnsurePolicyWriter();
+            var policy = GetLocalPolicy();
+            try
+            {
+                foreach (var profile in profiles)
                 {
-                    try
+                    // Set the default action before enabling a disabled firewall.
+                    TryApply("outbound action", () =>
                     {
-                        bool localMatches =
-                            firewallPolicy.DefaultOutboundAction[type] == expected;
-
-                        using var gpo =
-                            Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
-                                $@"SOFTWARE\Policies\Microsoft\WindowsFirewall\{policyKey}");
-
-                        bool gpoOverrides =
-                            gpo?.GetValue("DefaultOutboundAction") is int value &&
-                            (value == 1) !=
-                            (expected == NET_FW_ACTION_.NET_FW_ACTION_BLOCK);
-
-                        if (!localMatches || gpoOverrides)
+                        if (policy.DefaultOutboundAction[profile.Type] != profile.OutboundAction)
                         {
-                            mismatched.Add(
-                                gpoOverrides
-                                    ? $"{name} (Group Policy)"
-                                    : name);
+                            policy.DefaultOutboundAction[profile.Type] = profile.OutboundAction;
                         }
-                    }
-                    catch (Exception ex) when (
-                        ex is COMException or
-                        InvalidOperationException or
-                        UnauthorizedAccessException or
-                        System.Security.SecurityException or
-                        IOException)
+                    });
+                    TryApply("firewall enablement", () =>
                     {
-                        Debug.WriteLine(
-                            $"[ERROR] Could not verify {name} outbound policy: " +
-                            ex.Message);
+                        if (policy.FirewallEnabled[profile.Type] != profile.Enabled)
+                        {
+                            policy.FirewallEnabled[profile.Type] = profile.Enabled;
+                        }
+                    });
 
-                        mismatched.Add($"{name} (policy could not be read)");
+                    // One failed write must not prevent the other profiles from being restored.
+                    void TryApply(string setting, Action apply)
+                    {
+                        try
+                        {
+                            apply();
+                        }
+                        catch (Exception ex) when (IsFirewallProfileAccessError(ex))
+                        {
+                            Debug.WriteLine($"[ERROR] Could not set {profile.Name} {setting}: {ex.Message}");
+                        }
                     }
                 }
             }
             finally
             {
-                if (firewallPolicy != null)
+                Marshal.ReleaseComObject(policy);
+            }
+        }
+
+        internal static List<string> GetProfilesNotMatching(
+            IEnumerable<FirewallProfileState> expectedProfiles, bool checkGroupPolicy)
+        {
+            var mismatched = new List<string>();
+            var policy = GetLocalPolicy();
+            try
+            {
+                foreach (var expected in expectedProfiles)
                 {
-                    Marshal.ReleaseComObject(firewallPolicy);
+                    try
+                    {
+                        bool enabledMatches = policy.FirewallEnabled[expected.Type] == expected.Enabled;
+                        bool outboundMatches = policy.DefaultOutboundAction[expected.Type] == expected.OutboundAction;
+
+                        if (checkGroupPolicy && HasGroupPolicyOverride(expected))
+                        {
+                            mismatched.Add($"{expected.Name} (Group Policy)");
+                        }
+                        else if (!enabledMatches || !outboundMatches)
+                        {
+                            mismatched.Add(expected.Name);
+                        }
+                    }
+                    catch (Exception ex) when (IsFirewallProfileAccessError(ex))
+                    {
+                        Debug.WriteLine($"[ERROR] Could not verify {expected.Name} firewall policy: {ex.Message}");
+                        mismatched.Add($"{expected.Name} (policy could not be read)");
+                    }
                 }
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(policy);
             }
 
             return mismatched;
         }
 
-        public static NET_FW_ACTION_ GetDefaultOutboundAction()
+        private static bool HasGroupPolicyOverride(FirewallProfileState profile)
         {
-            INetFwPolicy2 firewallPolicy = GetLocalPolicy();
-            if (firewallPolicy == null)
-            {
-                return NET_FW_ACTION_.NET_FW_ACTION_ALLOW;
-            }
+            using var gpo = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                $@"SOFTWARE\Policies\Microsoft\WindowsFirewall\{profile.PolicyKey}");
 
+            return (gpo?.GetValue("DefaultOutboundAction") is int action &&
+                    (action == 1) != (profile.OutboundAction == NET_FW_ACTION_.NET_FW_ACTION_BLOCK)) ||
+                   (profile.OutboundAction == NET_FW_ACTION_.NET_FW_ACTION_BLOCK &&
+                    gpo?.GetValue("EnableFirewall") is int enabled && enabled != 1);
+        }
+
+        internal static bool AreProfilesLockedDown(IEnumerable<FirewallProfileState> profiles) =>
+            profiles.All(profile => profile.Enabled &&
+                profile.OutboundAction == NET_FW_ACTION_.NET_FW_ACTION_BLOCK &&
+                !HasGroupPolicyOverride(profile));
+
+        internal static bool IsLockdownEnabled()
+        {
             try
             {
-                var currentProfileTypes = (NET_FW_PROFILE_TYPE2_)firewallPolicy.CurrentProfileTypes;
-                if ((currentProfileTypes & NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PUBLIC) != 0)
-                {
-                    return firewallPolicy.DefaultOutboundAction[NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PUBLIC];
-                }
-                if ((currentProfileTypes & NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PRIVATE) != 0)
-                {
-                    return firewallPolicy.DefaultOutboundAction[NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PRIVATE];
-                }
-                if ((currentProfileTypes & NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_DOMAIN) != 0)
-                {
-                    return firewallPolicy.DefaultOutboundAction[NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_DOMAIN];
-                }
-                Debug.WriteLine("[WARN] GetDefaultOutboundAction: No specific profile type identified as active. Falling back to Public.");
-                return firewallPolicy.DefaultOutboundAction[NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PUBLIC];
+                return AreProfilesLockedDown(ReadFirewallProfiles());
             }
-            catch (COMException ex)
+            catch (Exception ex) when (IsFirewallProfileAccessError(ex))
             {
-                Debug.WriteLine($"[ERROR] GetDefaultOutboundAction: Failed. HResult: 0x{ex.HResult:X8}. Message: {ex.Message}");
-                return NET_FW_ACTION_.NET_FW_ACTION_ALLOW;
-            }
-            finally
-            {
-                if (firewallPolicy != null)
-                {
-                    Marshal.ReleaseComObject(firewallPolicy);
-                }
+                Debug.WriteLine($"[ERROR] Could not read Lockdown status: {ex.Message}");
+                return false;
             }
         }
+
+        internal static bool IsFirewallProfileAccessError(Exception ex) =>
+            ex is COMException or InvalidOperationException or UnauthorizedAccessException or
+                System.Security.SecurityException or IOException;
 
         private static List<string> ExecuteDeleteAndReturnNames(Func<INetFwRule2, bool> predicate)
         {
@@ -1729,16 +1953,34 @@ namespace MinimalFirewall
             return rulesToRemove;
         }
 
-        public static List<string> GetRuleNamesByPrefix(string prefix)
+        internal static List<string> DeleteTemporaryRules(
+            IEnumerable<string> requestedNames, bool includeUntrackedAllowAll = false, bool includeLegacy = false)
         {
-            if (string.IsNullOrWhiteSpace(prefix))
+            var names = requestedNames
+                .Where(name => name.StartsWith(TemporaryFirewallRule.Prefix, StringComparison.OrdinalIgnoreCase))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            if (names.Count == 0 && !includeUntrackedAllowAll && !includeLegacy)
             {
                 return [];
             }
 
-            return GetRuleNamesAndRelease(rule =>
-                !string.IsNullOrWhiteSpace(rule.Name) &&
-                rule.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+            FirewallRuntime.EnsurePolicyWriter();
+            lock (RuleBatchLock)
+            {
+                var targets = ReadPolicySnapshots()
+                    .Where(rule =>
+                        (names.Contains(rule.Name) ||
+                            (includeUntrackedAllowAll && TemporaryFirewallRule.IsAllowAllName(rule.Name)) ||
+                            (includeLegacy && !TemporaryFirewallRule.HasExpiryMarker(rule.Description))) &&
+                        TemporaryFirewallRule.IsOwned(rule))
+                    .ToList();
+
+                // Revalidate the full snapshot before deletion. A foreign rule with
+                // the same display name must not be removed along with the target.
+                RemoveSnapshotsTransactionally(targets, "DeleteTemporaryRules");
+                return targets.Select(rule => rule.Name).ToList();
+            }
         }
 
         public static List<string> DeleteRulesByPath(List<string> appPaths)
@@ -1768,25 +2010,6 @@ namespace MinimalFirewall
             return ExecuteDeleteAndReturnNames(rule => string.Equals(rule.serviceName, serviceName, StringComparison.OrdinalIgnoreCase));
         }
 
-        public static List<string> DeleteConflictingServiceRules(string serviceName, NET_FW_ACTION_ newAction, NET_FW_RULE_DIRECTION_ newDirection)
-        {
-            FirewallRuntime.EnsurePolicyWriter();
-            if (string.IsNullOrEmpty(serviceName))
-            {
-                return [];
-            }
-
-            NET_FW_ACTION_ conflictingAction = (newAction == NET_FW_ACTION_.NET_FW_ACTION_ALLOW)
-                ? NET_FW_ACTION_.NET_FW_ACTION_BLOCK
-                : NET_FW_ACTION_.NET_FW_ACTION_ALLOW;
-
-            return ExecuteDeleteAndReturnNames(rule =>
-                string.Equals(rule.serviceName, serviceName, StringComparison.OrdinalIgnoreCase) &&
-                (rule.Direction == newDirection || rule.Direction == NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_MAX) &&
-                rule.Action == conflictingAction
-            );
-        }
-
         public static List<string> DeleteUwpRules(List<string> packageFamilyNames)
         {
             FirewallRuntime.EnsurePolicyWriter();
@@ -1797,15 +2020,13 @@ namespace MinimalFirewall
 
             var pfnSet = new HashSet<string>(packageFamilyNames, StringComparer.OrdinalIgnoreCase);
 
-            return ExecuteDeleteAndReturnNames(rule =>
-            {
-                if (rule.Description?.StartsWith(MFWConstants.UwpDescriptionPrefix, StringComparison.Ordinal) == true)
-                {
-                    string pfnInRule = rule.Description[MFWConstants.UwpDescriptionPrefix.Length..];
-                    return pfnSet.Contains(pfnInRule);
-                }
-                return false;
-            });
+            var targets = GetAllRulesMapped(CreateRuleSnapshot)
+                .Where(rule => FirewallPackageScope.IsTagged(rule.Description) &&
+                    pfnSet.Contains(rule.Description[MFWConstants.UwpDescriptionPrefix.Length..]))
+                .ToList();
+
+            RemoveSnapshotsTransactionally(targets, "DeleteUwpRules");
+            return targets.Select(rule => rule.Name).ToList();
         }
 
         public static void DeleteRulesByName(List<string> ruleNames)
@@ -1910,7 +2131,7 @@ namespace MinimalFirewall
             }
         }
 
-        private static FirewallRuleSnapshot CreateRuleSnapshot(
+        internal static FirewallRuleSnapshot CreateRuleSnapshot(
             INetFwRule2 rule)
         {
             string applicationName;
@@ -1925,12 +2146,14 @@ namespace MinimalFirewall
                 applicationName = string.Empty;
             }
 
+            var secureRule = rule as INetFwRule3;
             return new FirewallRuleSnapshot
             {
                 Name = ReadOptionalString(() => rule.Name),
                 Description = ReadOptionalString(() => rule.Description),
                 ApplicationName = applicationName,
                 ServiceName = ReadOptionalString(() => rule.serviceName),
+                LocalAppPackageId = FirewallPackageScope.Read(rule),
                 Protocol = rule.Protocol,
 
                 // Ports are unavailable for protocols that do not support ports.
@@ -1954,7 +2177,13 @@ namespace MinimalFirewall
                 Grouping = ReadOptionalString(() => rule.Grouping),
                 InterfaceTypes =
                     ReadOptionalString(() => rule.InterfaceTypes, "All"),
-
+                Interfaces = rule.Interfaces is Array interfaces ? interfaces.Cast<string>().ToArray() : [],
+                EdgeTraversalOptions = rule.EdgeTraversalOptions,
+                LocalUserOwner = secureRule?.LocalUserOwner ?? string.Empty,
+                LocalUserAuthorizedList = secureRule?.LocalUserAuthorizedList ?? string.Empty,
+                RemoteUserAuthorizedList = secureRule?.RemoteUserAuthorizedList ?? string.Empty,
+                RemoteMachineAuthorizedList = secureRule?.RemoteMachineAuthorizedList ?? string.Empty,
+                SecureFlags = secureRule?.SecureFlags ?? 0,
                 EdgeTraversal =
                     ReadOptionalBool(() => rule.EdgeTraversal)
             };
@@ -1962,38 +2191,9 @@ namespace MinimalFirewall
 
         private static bool AreRulesExactlyEqual(
             FirewallRuleSnapshot left,
-            FirewallRuleSnapshot right)
-        {
-            static bool EqualText(string? first, string? second) =>
-                string.Equals(
-                    NormalizeRuleText(first),
-                    NormalizeRuleText(second),
-                    StringComparison.OrdinalIgnoreCase);
-
-            return
-                EqualText(left.Name, right.Name) &&
-                EqualText(left.Description, right.Description) &&
-                string.Equals(
-                    NormalizeRulePath(left.ApplicationName),
-                    NormalizeRulePath(right.ApplicationName),
-                    StringComparison.OrdinalIgnoreCase) &&
-                EqualText(left.ServiceName, right.ServiceName) &&
-                left.Protocol == right.Protocol &&
-                EqualText(left.LocalPorts, right.LocalPorts) &&
-                EqualText(left.RemotePorts, right.RemotePorts) &&
-                EqualText(
-                    left.IcmpTypesAndCodes,
-                    right.IcmpTypesAndCodes) &&
-                EqualText(left.LocalAddresses, right.LocalAddresses) &&
-                EqualText(left.RemoteAddresses, right.RemoteAddresses) &&
-                left.Direction == right.Direction &&
-                left.Action == right.Action &&
-                left.Enabled == right.Enabled &&
-                left.Profiles == right.Profiles &&
-                EqualText(left.Grouping, right.Grouping) &&
-                EqualText(left.InterfaceTypes, right.InterfaceTypes) &&
-                left.EdgeTraversal == right.EdgeTraversal;
-        }
+            FirewallRuleSnapshot right) =>
+            string.Equals(left.Name.Trim(), right.Name.Trim(), StringComparison.OrdinalIgnoreCase) &&
+            AreRulesDuplicateSettingsEqual(left, right);
 
         private static bool AreRulesDuplicateSettingsEqual(
             FirewallRuleSnapshot left,
@@ -2007,11 +2207,9 @@ namespace MinimalFirewall
 
             return
                 EqualText(left.Description, right.Description) &&
-                string.Equals(
-                    NormalizeRulePath(left.ApplicationName),
-                    NormalizeRulePath(right.ApplicationName),
-                    StringComparison.OrdinalIgnoreCase) &&
+                EqualText(left.ApplicationName, right.ApplicationName) &&
                 EqualText(left.ServiceName, right.ServiceName) &&
+                EqualText(left.LocalAppPackageId, right.LocalAppPackageId) &&
                 left.Protocol == right.Protocol &&
                 EqualText(left.LocalPorts, right.LocalPorts) &&
                 EqualText(left.RemotePorts, right.RemotePorts) &&
@@ -2026,7 +2224,14 @@ namespace MinimalFirewall
                 left.Profiles == right.Profiles &&
                 EqualText(left.Grouping, right.Grouping) &&
                 EqualText(left.InterfaceTypes, right.InterfaceTypes) &&
-                left.EdgeTraversal == right.EdgeTraversal;
+                left.Interfaces.SequenceEqual(right.Interfaces, StringComparer.OrdinalIgnoreCase) &&
+                left.EdgeTraversal == right.EdgeTraversal &&
+                left.EdgeTraversalOptions == right.EdgeTraversalOptions &&
+                EqualText(left.LocalUserOwner, right.LocalUserOwner) &&
+                EqualText(left.LocalUserAuthorizedList, right.LocalUserAuthorizedList) &&
+                EqualText(left.RemoteUserAuthorizedList, right.RemoteUserAuthorizedList) &&
+                EqualText(left.RemoteMachineAuthorizedList, right.RemoteMachineAuthorizedList) &&
+                left.SecureFlags == right.SecureFlags;
         }
 
         private static bool SnapshotCollectionsMatchExactly(
@@ -2059,11 +2264,13 @@ namespace MinimalFirewall
 
         private static void RemoveSnapshotsTransactionally(
             IReadOnlyCollection<FirewallRuleSnapshot> requestedSnapshots,
-            string operation)
+            string operation,
+            Action? commit = null)
                 {
                     FirewallRuntime.EnsurePolicyWriter();
                     if (requestedSnapshots.Count == 0)
                     {
+                        commit?.Invoke();
                         return;
                     }
 
@@ -2088,6 +2295,9 @@ namespace MinimalFirewall
                     {
                         firewallPolicy = GetLocalPolicy();
                         rulesCollection = firewallPolicy.Rules;
+                        var unmatched = requestedSnapshots
+                            .GroupBy(snapshot => snapshot.Name, StringComparer.OrdinalIgnoreCase)
+                            .ToDictionary(group => group.Key, group => group.ToList(), StringComparer.OrdinalIgnoreCase);
 
                         foreach (INetFwRule2 rule in rulesCollection)
                         {
@@ -2095,38 +2305,18 @@ namespace MinimalFirewall
 
                             try
                             {
-                                FirewallRuleSnapshot liveSnapshot =
-                                    CreateRuleSnapshot(rule);
-
-                                int requestedMatchIndex = requestedSnapshots
-                                    .Select((snapshot, index) => new
-                                    {
-                                        Snapshot = snapshot,
-                                        Index = index
-                                    })
-                                    .Where(item =>
-                                        !liveTargets.Any(existing =>
-                                            AreRulesExactlyEqual(
-                                                existing.Snapshot,
-                                                item.Snapshot)) ||
-                                        requestedSnapshots.Count(candidate =>
-                                            AreRulesExactlyEqual(
-                                                candidate,
-                                                item.Snapshot)) >
-                                        liveTargets.Count(existing =>
-                                            AreRulesExactlyEqual(
-                                                existing.Snapshot,
-                                                item.Snapshot)))
-                                    .Where(item =>
-                                        AreRulesExactlyEqual(
-                                            item.Snapshot,
-                                            liveSnapshot))
-                                    .Select(item => item.Index)
-                                    .DefaultIfEmpty(-1)
-                                    .First();
+                                if (!unmatched.TryGetValue(NormalizeRuleText(rule.Name), out var candidates) ||
+                                    candidates.Count == 0)
+                                {
+                                    continue;
+                                }
+                                FirewallRuleSnapshot liveSnapshot = CreateRuleSnapshot(rule);
+                                int requestedMatchIndex = candidates.FindIndex(snapshot =>
+                                    AreRulesExactlyEqual(snapshot, liveSnapshot));
 
                                 if (requestedMatchIndex >= 0)
                                 {
+                                    candidates.RemoveAt(requestedMatchIndex);
                                     string transactionName =
                                         CreateTransactionRuleName(
                                             operation,
@@ -2148,14 +2338,7 @@ namespace MinimalFirewall
                             }
                         }
 
-                        List<FirewallRuleSnapshot> liveSnapshots =
-                            liveTargets
-                                .Select(target => target.Snapshot)
-                                .ToList();
-
-                        if (!SnapshotCollectionsMatchExactly(
-                                requestedSnapshots,
-                                liveSnapshots))
+                        if (liveTargets.Count != requestedSnapshots.Count)
                         {
                             throw new InvalidOperationException(
                                 "The target Windows Firewall rules changed before the " +
@@ -2199,8 +2382,7 @@ namespace MinimalFirewall
                             }
                         }
 
-                        List<FirewallRuleSnapshot> afterRename =
-                            GetAllRulesMapped(CreateRuleSnapshot);
+                        List<FirewallRuleSnapshot> afterRename = ReadPolicySnapshots();
 
                         foreach (var target in liveTargets)
                         {
@@ -2230,8 +2412,7 @@ namespace MinimalFirewall
                             rulesCollection.Remove(target.TransactionName);
                         }
 
-                        List<FirewallRuleSnapshot> remaining =
-                            GetAllRulesMapped(CreateRuleSnapshot);
+                        List<FirewallRuleSnapshot> remaining = ReadPolicySnapshots();
 
                         foreach (var target in liveTargets)
                         {
@@ -2246,6 +2427,7 @@ namespace MinimalFirewall
                                     "after deletion.");
                             }
                         }
+                        commit?.Invoke();
                     }
                     catch (Exception removalError)
                     {
@@ -2257,9 +2439,7 @@ namespace MinimalFirewall
                             {
                                 try
                                 {
-                                    ApplySnapshotToComRule(
-                                        target.Rule,
-                                        target.Snapshot);
+                                    target.Rule.Name = target.Snapshot.Name;
 
                                     FirewallRuleSnapshot restored =
                                         CreateRuleSnapshot(target.Rule);
@@ -2356,13 +2536,11 @@ namespace MinimalFirewall
 
                                             if (rollbackTarget == null)
                                             {
-                                                CreateRuleFromSnapshot(target.Snapshot);
+                                                CreateRuleFromSnapshot(target.Snapshot, checkForDuplicate: false);
                                             }
                                             else
                                             {
-                                                ApplySnapshotToComRule(
-                                                    rollbackTarget,
-                                                    target.Snapshot);
+                                                rollbackTarget.Name = target.Snapshot.Name;
 
                                                 FirewallRuleSnapshot restored =
                                                     CreateRuleSnapshot(rollbackTarget);
@@ -2398,7 +2576,7 @@ namespace MinimalFirewall
                                     }
                                     else
                                     {
-                                        CreateRuleFromSnapshot(target.Snapshot);
+                                        CreateRuleFromSnapshot(target.Snapshot, checkForDuplicate: false);
                                     }
                                 }
                                 catch (Exception ex)
@@ -2517,6 +2695,10 @@ namespace MinimalFirewall
                 string.Equals(
                     rule.Grouping,
                     "Minimal Firewall",
+                    StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(
+                    rule.Grouping,
+                    "Minimal Firewall (Wildcard)",
                     StringComparison.OrdinalIgnoreCase);
         }
 
@@ -2591,7 +2773,10 @@ namespace MinimalFirewall
             }
         }
 
-        public static void CreateRule(INetFwRule2 rule, bool requireExactRule = false)
+        public static void CreateRule(INetFwRule2 rule, bool requireExactRule = false) =>
+            CreateRule(rule, requireExactRule, checkForDuplicate: true);
+
+        private static void CreateRule(INetFwRule2 rule, bool requireExactRule, bool checkForDuplicate)
         {
             FirewallRuntime.EnsurePolicyWriter();
             INetFwPolicy2? firewallPolicy = null;
@@ -2599,7 +2784,7 @@ namespace MinimalFirewall
 
             try
             {
-                if (RuleAlreadyExists(rule))
+                if (checkForDuplicate && RuleAlreadyExists(rule))
                 {
                     Debug.WriteLine(
                         $"[INFO] CreateRule: Exact duplicate skipped: " +
@@ -3038,6 +3223,12 @@ namespace MinimalFirewall
                         if (before.Enabled == isEnabled)
                         {
                             return true;
+                        }
+
+                        if (isEnabled && FirewallPackageScope.IsUnscopedUwpRule(matchedRule))
+                        {
+                            errorMessage = "This UWP rule has no package identity. Recreate it for the intended app before enabling it.";
+                            return false;
                         }
 
                         matchedRule.Enabled = isEnabled;

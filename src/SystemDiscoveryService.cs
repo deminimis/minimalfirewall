@@ -3,6 +3,7 @@ using System.IO;
 using System.Management;
 using System.Diagnostics;
 using System;
+using System.Globalization;
 using System.Security.Cryptography;
 
 namespace MinimalFirewall
@@ -10,8 +11,8 @@ namespace MinimalFirewall
     public static class SystemDiscoveryService
     {
         private static bool _wmiQueryFailedMessageShown = false;
-        public record ProcessExtendedDetails(string CommandLine, string ParentProcessId, string ParentProcessName, string ProcessOwner);
         private static readonly SlidingCache _processDetailsCache = new();
+        public record ProcessExtendedDetails(string CommandLine, string ParentProcessId, string ParentProcessName, string ProcessOwner);
 
         public static List<ServiceViewModel> GetServicesWithExePaths()
         {
@@ -62,12 +63,12 @@ namespace MinimalFirewall
 
         public static ProcessExtendedDetails GetExtendedProcessDetailsByPID(string processId)
         {
-            if (string.IsNullOrEmpty(processId) || processId == "0" || !uint.TryParse(processId, out _))
+            if (ParseProcessId(processId) is not { } pid)
             {
                 return new ProcessExtendedDetails(string.Empty, string.Empty, string.Empty, string.Empty);
             }
 
-            string cacheKey = $"procdetails_{processId}";
+            string cacheKey = $"procdetails_{pid}";
             if (_processDetailsCache.TryGetValue(cacheKey, out ProcessExtendedDetails? cachedDetails) && cachedDetails != null)
             {
                 return cachedDetails;
@@ -80,7 +81,7 @@ namespace MinimalFirewall
 
             try
             {
-                var query = new ObjectQuery($"SELECT CommandLine, ParentProcessId FROM Win32_Process WHERE ProcessId = {processId}");
+                var query = new ObjectQuery($"SELECT CommandLine, ParentProcessId FROM Win32_Process WHERE ProcessId = {pid}");
                 using var searcher = new ManagementObjectSearcher(query);
                 using var results = searcher.Get();
 
@@ -133,7 +134,7 @@ namespace MinimalFirewall
 
         public static string GetServicesByPID(string processId)
         {
-            if (string.IsNullOrEmpty(processId) || processId == "0" || !uint.TryParse(processId, out _))
+            if (ParseProcessId(processId) is not { } pid)
             {
                 return string.Empty;
             }
@@ -141,7 +142,7 @@ namespace MinimalFirewall
             var serviceNames = new List<string?>();
             try
             {
-                var query = new ObjectQuery($"SELECT Name FROM Win32_Service WHERE ProcessId = {processId}");
+                var query = new ObjectQuery($"SELECT Name FROM Win32_Service WHERE ProcessId = {pid}");
                 using var searcher = new ManagementObjectSearcher(query);
                 using var results = searcher.Get();
                 foreach (ManagementBaseObject serviceBaseObject in results)
@@ -149,13 +150,26 @@ namespace MinimalFirewall
                     using var service = (ManagementObject)serviceBaseObject;
                     serviceNames.Add(service["Name"]?.ToString());
                 }
-                return string.Join(", ", serviceNames.Where(n => !string.IsNullOrEmpty(n)));
+                return string.Join(", ", serviceNames.Where(n => !string.IsNullOrEmpty(n)).Order(StringComparer.OrdinalIgnoreCase));
             }
             catch (Exception ex) when (ex is ManagementException or System.Runtime.InteropServices.COMException)
             {
                 Debug.WriteLine($"WMI Query for PID failed: {ex.Message}");
                 return string.Empty;
             }
+        }
+
+        internal static uint? ParseProcessId(string? processId)
+        {
+            if (string.IsNullOrEmpty(processId))
+            {
+                return null;
+            }
+
+            bool hex = processId.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+            return uint.TryParse(hex ? processId.AsSpan(2) : processId.AsSpan(),
+                hex ? NumberStyles.AllowHexSpecifier : NumberStyles.None,
+                CultureInfo.InvariantCulture, out uint pid) && pid > 0 ? pid : null;
         }
 
         public static List<string> GetFilesInFolder(string directoryPath, List<string> searchPatterns)

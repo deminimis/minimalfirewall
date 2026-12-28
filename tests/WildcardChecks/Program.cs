@@ -149,6 +149,51 @@ try
     ignoreOnly.RemoveRule(ignoreOnly.GetRules().Single(rule => rule.Action == "Allow (Outbound)"));
     Expect(ignoreOnly.Match(matchingApp) == null && shouldIgnore(ignoreOnly, matchingApp),
         "An Ignore-only match must never be returned for Windows Firewall rule creation.");
+
+    using var importActions = new FirewallActionsService(null!, logger, null!, null!, null!, ignoreOnly, data);
+    using var importWorker = new BackgroundFirewallTaskService(importActions, logger, ignoreOnly, data);
+    importActions.BackgroundTaskService = importWorker;
+    ownerProperty.SetValue(null, true); // Imports are only accepted from the policy owner.
+
+    const string import = """
+        {"WildcardRules":[{"FolderPath":"C:\\Import","Action":"Block (Outbound)"}]}
+        """;
+    await importActions.ImportRulesAsync(import, replace: false).WaitAsync(TimeSpan.FromSeconds(5));
+    using (var reloaded = OpenRules())
+    {
+        Expect(reloaded.Match(@"C:\Import\tool.exe")?.Action == "Block (Outbound)",
+            "A queued wildcard-only import must finish and persist its definitions.");
+    }
+
+    try
+    {
+        await importActions.ImportRulesAsync("""
+            {"AdvancedRules":[],"WildcardRules":[{"FolderPath":"C:\\Import","Action":"Invalid"}]}
+            """, replace: true).WaitAsync(TimeSpan.FromSeconds(5));
+        Expect(false, "Replace must surface invalid definitions to the caller.");
+    }
+    catch (ArgumentException)
+    {
+        Expect(ignoreOnly.GetRules().Count == 2, "Invalid Replace must preserve the existing definitions.");
+        using var reloaded = OpenRules();
+        Expect(reloaded.GetRules().Count == 2, "Invalid Replace must preserve the rules file.");
+    }
+
+    // Force the atomic file move to fail without touching the app's real configuration.
+    File.Move(configPath, configPath + ".original");
+    Directory.CreateDirectory(configPath);
+    try
+    {
+        await importActions.ImportRulesAsync("""
+            {"WildcardRules":[{"FolderPath":"C:\\WriteFailure","Action":"Allow (Outbound)"}]}
+            """, replace: false).WaitAsync(TimeSpan.FromSeconds(5));
+        Expect(false, "Import must surface an error if wildcard definitions could not be written.");
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        Expect(ignoreOnly.GetRules().Count == 2, "Failed persistence must preserve the cached definitions.");
+    }
+    ownerProperty.SetValue(null, false);
 }
 finally
 {

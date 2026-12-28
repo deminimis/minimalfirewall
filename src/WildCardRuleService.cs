@@ -18,6 +18,23 @@ namespace MinimalFirewall
 
         private Dictionary<WildcardRule, (Regex? FolderRegex, Regex? ExeRegex)> _regexCache = [];
 
+        // Version folders (app-1.0.9015, 120.0.6099.71) change on every update, so a wildcard on them stops
+        // matching. Suggest the stable parent instead, but never a drive root or a shared system folder,
+        // where a wildcard would cover unrelated programs.
+        private static readonly Regex VersionFolder = new(
+            @"^(?:.*[-_])?\d+(?:[._-]\d+)+$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly string[] BroadFolders =
+        [
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+        ];
+
         public WildcardRuleService()
             : this(ConfigPathManager.GetConfigPath("wildcard_rules.json"))
         {
@@ -46,27 +63,38 @@ namespace MinimalFirewall
         public void AddRule(WildcardRule rule)
         {
             ArgumentNullException.ThrowIfNull(rule);
+            ImportRules([rule], replace: false);
+        }
 
+        internal void ImportRules(IReadOnlyList<WildcardRule> rules, bool replace)
+        {
             _lock.EnterWriteLock();
             try
             {
-                var existing = _rules.FirstOrDefault(existing => RulesEqual(existing, rule));
-                if (existing != null)
+                var updated = replace ? new List<WildcardRule>() : new List<WildcardRule>(_rules);
+                foreach (var rule in rules)
                 {
-                    if (rule.IsIgnore && rule.IgnoreUntil is { } deadline &&
-                        (existing.IgnoreUntil == null || deadline > existing.IgnoreUntil))
+                    int index = updated.FindIndex(existing => RulesEqual(existing, rule));
+                    if (index < 0)
                     {
-                        _rules[_rules.IndexOf(existing)] = rule;
-                        _regexCache.Remove(existing);
-                        UpdateCacheForRule(rule);
-                        SaveRules();
+                        updated.Add(rule);
                     }
+                    else if (rule.IsIgnore && rule.IgnoreUntil is { } deadline &&
+                        (updated[index].IgnoreUntil == null || deadline > updated[index].IgnoreUntil))
+                    {
+                        updated[index] = rule;
+                    }
+                }
+                if (updated.SequenceEqual(_rules))
+                {
                     return;
                 }
 
-                _rules.Add(rule);
-                UpdateCacheForRule(rule);
-                SaveRules();
+                var cache = updated.ToDictionary(rule => rule, BuildCacheEntry);
+                string json = JsonSerializer.Serialize(updated, WildcardRuleJsonContext.Default.ListWildcardRule);
+                FileUtility.WriteAllTextAtomic(_configPath, json);
+                _rules = updated;
+                _regexCache = cache;
             }
             finally
             {
@@ -210,7 +238,9 @@ namespace MinimalFirewall
             }
         }
 
-        private void UpdateCacheForRule(WildcardRule rule)
+        private void UpdateCacheForRule(WildcardRule rule) => _regexCache[rule] = BuildCacheEntry(rule);
+
+        private static (Regex? FolderRegex, Regex? ExeRegex) BuildCacheEntry(WildcardRule rule)
         {
             Regex? folderRegex = null;
             Regex? exeRegex = null;
@@ -248,25 +278,8 @@ namespace MinimalFirewall
                 Debug.WriteLine($"[Wildcard Cache] Invalid exe regex for {rule.ExeName}: {ex.Message}");
             }
 
-            _regexCache[rule] = (folderRegex, exeRegex);
+            return (folderRegex, exeRegex);
         }
-
-        // Version folders (app-1.0.9015, 120.0.6099.71) change on every update, so a wildcard on them stops
-        // matching. Suggest the stable parent instead, but never a drive root or a shared system folder,
-        // where a wildcard would cover unrelated programs.
-        private static readonly Regex VersionFolder = new(
-            @"^(?:.*[-_])?\d+(?:[._-]\d+)+$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
-        private static readonly string[] BroadFolders =
-        [
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-        ];
 
         public static string? SuggestFolder(string? exePath)
         {

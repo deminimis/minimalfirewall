@@ -91,6 +91,7 @@ public class AdvancedRuleViewModel
     public string ProtocolName { get; set; } = string.Empty;
     public string ApplicationName { get; set; } = string.Empty;
     public string ServiceName { get; set; } = string.Empty;
+    public string LocalAppPackageId { get; set; } = string.Empty;
     public string LocalAddresses { get; set; } = string.Empty;
     public string RemoteAddresses { get; set; } = string.Empty;
     public string Profiles { get; set; } = string.Empty;
@@ -102,6 +103,8 @@ public class AdvancedRuleViewModel
     public string IcmpTypesAndCodes { get; set; } = string.Empty;
     public DateTime? DateAdded { get; set; }
     public string AutoAllowedPublisher { get; set; } = string.Empty;
+
+    internal bool HasDomainTag => Description?.Contains("[MFW-Domain:", StringComparison.Ordinal) == true;
 
     // Checks if all firewall-relevant properties match (Case-Insensitive for strings)
     public bool HasSameSettings(AdvancedRuleViewModel? other)
@@ -121,6 +124,7 @@ public class AdvancedRuleViewModel
                Protocol == other.Protocol &&
                Eq(ApplicationName, other.ApplicationName) &&
                Eq(ServiceName, other.ServiceName) &&
+               Eq(LocalAppPackageId, other.LocalAppPackageId) &&
                Eq(LocalPorts, other.LocalPorts) &&
                Eq(RemotePorts, other.RemotePorts) &&
                Eq(LocalAddresses, other.LocalAddresses) &&
@@ -186,6 +190,7 @@ public class PendingConnectionViewModel
     public string ProcessOwner { get; set; } = string.Empty;
     public string AppPath { get; set; } = string.Empty;
     public string FileName => Path.GetFileName(AppPath);
+    internal bool IsServiceHost => FileName.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase);
     public string Direction { get; set; } = string.Empty;
     public string ServiceName { get; set; } = string.Empty;
     public string Protocol { get; set; } = string.Empty;
@@ -208,6 +213,30 @@ public class PendingConnectionViewModel
     public string LocalAddress { get; set; } = string.Empty;
     public string FilterId { get; set; } = string.Empty;
     public string LayerId { get; set; } = string.Empty;
+    public string FilterOrigin { get; set; } = string.Empty;
+    public string InterfaceIndex { get; set; } = string.Empty;
+
+    internal bool CanCreateServiceHostDestinationRule =>
+        IsServiceHost && Path.IsPathFullyQualified(AppPath) &&
+        Direction == "Outgoing" && Protocol is "6" or "17" &&
+        IsDefaultOutboundBlock &&
+        ushort.TryParse(RemotePort, out ushort port) && port > 0 &&
+        IsConcreteDestinationAddress(RemoteAddress);
+
+    // Older 5157 records do not have a filter origin. The user must still review
+    // the scope; a rule cannot override an explicit firewall block.
+    private bool IsDefaultOutboundBlock =>
+        string.IsNullOrEmpty(FilterOrigin) ||
+        FilterOrigin.Equals("Default Outbound", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsConcreteDestinationAddress(string value) =>
+        System.Net.IPAddress.TryParse(value, out var address) &&
+        !address.Equals(System.Net.IPAddress.Any) &&
+        !address.Equals(System.Net.IPAddress.IPv6Any) &&
+        !address.Equals(System.Net.IPAddress.Broadcast) &&
+        !address.IsIPv6Multicast &&
+        (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ||
+            address.GetAddressBytes()[0] is not (>= 224 and <= 239));
 }
 
 public class WildcardRule
@@ -399,6 +428,7 @@ public record CreateAdvancedRulePayload
     public AdvancedRuleViewModel ViewModel { get; init; } = new();
     public string InterfaceTypes { get; init; } = "";
     public string IcmpTypesAndCodes { get; init; } = "";
+    public bool RequireExactRule { get; init; }
 }
 
 public record EditAdvancedRulePayload
