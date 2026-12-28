@@ -7,10 +7,11 @@ using MinimalFirewall.TypedObjects;
 using System.Collections.Generic;
 using System.Net;
 using System.Text;
-using System.Threading.Channels;
 using System.Threading.Tasks;
+using System.Threading.Channels;
 using System.Windows.Forms;
 using System;
+using System.Security.Principal;
 
 namespace MinimalFirewall
 {
@@ -46,6 +47,8 @@ namespace MinimalFirewall
 
         private EventLogWatcher? _eventWatcher;
         private volatile ProcessingSession _processingSession = new();
+        private Task? _eventWorkers;
+        private volatile bool _disposed;
         private readonly string _currentAssemblyName;
 
         internal sealed class ProcessingSession
@@ -66,10 +69,12 @@ namespace MinimalFirewall
         internal sealed class PendingNotification
         {
             internal volatile bool IsPublished;
+            internal Guid EventId { get; init; }
         }
 
         internal sealed record BlockedEvent(Dictionary<string, string> Fields, int? RawDirectionCode)
         {
+            internal DateTime ObservedAt { get; init; } = DateTime.UtcNow;
             internal string this[string name] => Fields.TryGetValue(name, out string? value) ? value : string.Empty;
         }
 
@@ -97,7 +102,7 @@ namespace MinimalFirewall
 
         public void Start()
         {
-            if (_eventWatcher?.Enabled == true)
+            if (!FirewallRuntime.IsPolicyOwner || _disposed || _eventWatcher?.Enabled == true)
             {
                 return;
             }
@@ -108,10 +113,8 @@ namespace MinimalFirewall
                 var query = new EventLogQuery(SecurityLogName, PathType.LogName, $"*[System[(EventID={BlockedConnectionEventId})]]");
                 _eventWatcher = new EventLogWatcher(query);
                 _eventWatcher.EventRecordWritten += OnEventRecordWritten;
-                for (int i = 0; i < EventWorkerCount; i++)
-                {
-                    _ = Task.Run(() => ProcessEventsAsync(session));
-                }
+                _eventWorkers = Task.WhenAll(Enumerable.Range(0, EventWorkerCount)
+                    .Select(_ => Task.Run(() => ProcessEventsAsync(session))));
 
                 _eventWatcher.Enabled = true;
                 _logAction($"[EventListener] Event watcher started successfully (Listening for {BlockedConnectionEventId}).");
@@ -120,6 +123,8 @@ namespace MinimalFirewall
             {
                 StopWatching();
                 _logAction($"[EventListener ERROR] Permission denied reading Security log: {ex.Message}");
+                if (FirewallRuntime.IsService)
+                    throw new InvalidOperationException("The firewall service could not subscribe to the Security log.", ex);
                 MessageBox.Show("Could not start firewall event listener. Please run as Administrator.", "Permission Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -127,7 +132,7 @@ namespace MinimalFirewall
         public void Stop()
         {
             StopWatching();
-            DisableWfpAuditing();
+            DisableAuditing();
         }
 
         private void StopWatching()
@@ -148,11 +153,13 @@ namespace MinimalFirewall
 
         public void EnableAuditing()
         {
+            if (!FirewallRuntime.IsPolicyOwner) return;
             EnsureWfpAuditingEnabled();
         }
 
         public void DisableAuditing()
         {
+            if (!FirewallRuntime.IsPolicyOwner) return;
             DisableWfpAuditing();
         }
 
@@ -174,12 +181,15 @@ namespace MinimalFirewall
                 BlockedEvent blockedEvent;
                 using (record)
                 {
-                    if (session.IsStopped)
+                    if (session.IsStopped || !FirewallRuntime.IsPolicyOwner)
                     {
                         return;
                     }
 
-                    blockedEvent = ParseBlockedEvent(record.ToXml());
+                    blockedEvent = ParseBlockedEvent(record.ToXml()) with
+                    {
+                        ObservedAt = record.TimeCreated?.ToUniversalTime() ?? DateTime.UtcNow
+                    };
                     if (ParseDirection(blockedEvent["Direction"]) is not (DirectionInbound or DirectionOutbound))
                     {
                         blockedEvent = blockedEvent with { RawDirectionCode = ReadRawDirection(record) };
@@ -369,23 +379,35 @@ namespace MinimalFirewall
                     return;
                 }
 
+                (int SessionId, string UserSid) target;
+                if (FirewallRuntime.IsService) target = ServiceNotifications.LocateProcess(pidStr, blockedEvent.ObservedAt);
+                else
+                {
+                    using var process = Process.GetCurrentProcess();
+                    using var identity = WindowsIdentity.GetCurrent();
+                    target = (process.SessionId, identity.User?.Value ?? "");
+                }
+                Guid eventId = FirewallRuntime.IsService ? Guid.NewGuid() : Guid.Empty;
+                bool IsSnoozed() => HasActiveSnooze(_snoozedApps, appPath) ||
+                    HasActiveSnooze(_snoozedApps, SessionKey(appPath, target.SessionId, target.UserSid));
+
                 bool isServiceHost = Path.GetFileName(appPath).Equals("svchost.exe", StringComparison.OrdinalIgnoreCase);
-                notificationKey = $"{appPath}|{direction}";
+                notificationKey = $"{appPath}|{direction}|{target.SessionId}|{target.UserSid}";
                 bool keepServiceHostHistory = isServiceHost && direction == DirectionOutbound;
                 if (!keepServiceHostHistory &&
-                    (HasActiveSnooze(_snoozedApps, appPath) ||
+                    (IsSnoozed() ||
                      (session.PendingNotifications.TryGetValue(notificationKey, out var pending) && pending.IsPublished)))
                 {
                     return;
                 }
 
-                if (!_isLockdownEnabled() || session.IsStopped || ShouldIgnoreNotification(appPath))
+                if (!_isLockdownEnabled() || session.IsStopped || ShouldIgnoreNotification(appPath, target.SessionId, target.UserSid))
                 {
                     return;
                 }
 
-                var reservation = new PendingNotification();
-                if (!HasActiveSnooze(_snoozedApps, appPath) && session.PendingNotifications.TryAdd(notificationKey, reservation))
+                var reservation = new PendingNotification { EventId = eventId };
+                if (!IsSnoozed() && session.PendingNotifications.TryAdd(notificationKey, reservation))
                 {
                     ownedNotification = reservation;
                 }
@@ -411,6 +433,12 @@ namespace MinimalFirewall
                 // Create pending connection context for conservative rule matching
                 var pendingContext = new PendingConnectionViewModel
                 {
+                    ServiceEventId = eventId,
+                    SourceSessionId = target.SessionId,
+                    TargetSessionId = target.SessionId,
+                    TargetUserSid = target.UserSid,
+                    SourceUserSid = target.UserSid,
+                    ObservedAt = blockedEvent.ObservedAt,
                     ProcessId = pidStr,
                     AppPath = appPath,
                     Direction = direction,
@@ -486,13 +514,13 @@ namespace MinimalFirewall
 
                     _logAction($"[Wildcard] Could not apply match for {appPath}; showing the blocked connection.");
                 }
-                else if (CheckAutoAllowTrusted(session, appPath, direction))
+                else if (CheckAutoAllowTrusted(session, appPath, direction, target.UserSid))
                 {
                     _logAction($"[EventListener] Suppressed popup: Auto-allowed trusted publisher for {appPath}");
                     return;
                 }
 
-                if (session.IsStopped || ShouldIgnoreNotification(appPath))
+                if (session.IsStopped || ShouldIgnoreNotification(appPath, target.SessionId, target.UserSid))
                 {
                     return;
                 }
@@ -648,7 +676,7 @@ namespace MinimalFirewall
             });
         }
 
-        private bool CheckAutoAllowTrusted(ProcessingSession session, string appPath, string direction)
+        private bool CheckAutoAllowTrusted(ProcessingSession session, string appPath, string direction, string sourceUserSid)
         {
             bool checkWhitelist = _appSettings.AutoAllowWhitelistedPublishers;
             bool checkOsTrust = _appSettings.AutoAllowSystemSignedApps;
@@ -658,7 +686,7 @@ namespace MinimalFirewall
                 return false;
             }
 
-            if (IsInExcludedFolder(appPath))
+            if ((FirewallRuntime.IsService && IsUnsafeSourceProfile(appPath, sourceUserSid)) || IsInExcludedFolder(appPath))
             {
                 _logAction($"[AutoAllow] Skipped (excluded folder): {appPath}");
                 return false;
@@ -718,8 +746,7 @@ namespace MinimalFirewall
                 Action = allowAction,
                 AutoAllowedPublisher = matchedPublisher
             };
-            backgroundTasks.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload));
-            return true;
+            return backgroundTasks.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload));
         }
 
         private bool IsInExcludedFolder(string appPath)
@@ -866,7 +893,20 @@ namespace MinimalFirewall
             }
         }
 
-        
+        public void ClearPendingNotification(PendingConnectionViewModel pending)
+        {
+            if (pending.ServiceEventId == Guid.Empty)
+            {
+                ClearPendingNotification(pending.AppPath, pending.Direction);
+                return;
+            }
+            var notifications = _processingSession.PendingNotifications;
+            foreach (var entry in notifications)
+            {
+                if (entry.Value.EventId == pending.ServiceEventId)
+                    notifications.TryRemove(entry);
+            }
+        }
 
         public void ClearPendingNotification(string appPath, string direction)
         {
@@ -882,26 +922,26 @@ namespace MinimalFirewall
             string keyPrefix = broadKey + "|";
             foreach (var key in pendingNotifications.Keys)
             {
-                if (key.StartsWith(keyPrefix, StringComparison.Ordinal))
+                if (key.StartsWith(keyPrefix, StringComparison.OrdinalIgnoreCase))
                 {
                     pendingNotifications.TryRemove(key, out _);
                 }
             }
         }
 
-        public void SnoozeNotificationsForApp(string appPath, TimeSpan duration)
+        public void SnoozeNotificationsForApp(string appPath, TimeSpan duration, int? sessionId = null, string userSid = "")
         {
             if (string.IsNullOrWhiteSpace(appPath) || duration <= TimeSpan.Zero)
             {
                 return;
             }
 
-            _snoozedApps[appPath] = duration == TimeSpan.MaxValue
+            _snoozedApps[SessionKey(appPath, sessionId, userSid)] = duration == TimeSpan.MaxValue
                 ? DateTime.MaxValue
                 : DateTime.UtcNow.Add(duration);
         }
 
-        internal void IgnoreNotificationsForApp(string appPath, TimeSpan duration)
+        internal void IgnoreNotificationsForApp(string appPath, TimeSpan duration, int? sessionId = null, string userSid = "")
         {
             if (string.IsNullOrWhiteSpace(appPath) || duration <= TimeSpan.Zero)
             {
@@ -911,11 +951,12 @@ namespace MinimalFirewall
             DateTime deadline = duration == TimeSpan.MaxValue
                 ? DateTime.MaxValue
                 : DateTime.UtcNow.Add(duration);
-            _ignoredApps.AddOrUpdate(appPath, deadline, (_, existing) => existing > deadline ? existing : deadline);
+            _ignoredApps.AddOrUpdate(SessionKey(appPath, sessionId, userSid), deadline, (_, existing) => existing > deadline ? existing : deadline);
         }
 
-        internal bool ShouldIgnoreNotification(string appPath) =>
-            HasActiveSnooze(_ignoredApps, appPath) || _wildcardRuleService.ShouldIgnoreNotification(appPath);
+        internal bool ShouldIgnoreNotification(string appPath, int? sessionId = null, string userSid = "") =>
+            HasActiveSnooze(_ignoredApps, appPath) ||
+            HasActiveSnooze(_ignoredApps, SessionKey(appPath, sessionId, userSid)) || _wildcardRuleService.ShouldIgnoreNotification(appPath);
 
         public void ClearAllSnoozes()
         {
@@ -924,22 +965,52 @@ namespace MinimalFirewall
             _logAction("[EventListener] Cleared all snoozes.");
         }
 
-        private static bool HasActiveSnooze(ConcurrentDictionary<string, DateTime> snoozes, string appPath)
+        private static string SessionKey(string appPath, int? sessionId, string userSid) =>
+            sessionId.HasValue ? $"{appPath}|{sessionId.Value}|{userSid}" : appPath;
+
+        private static bool HasActiveSnooze(ConcurrentDictionary<string, DateTime> snoozes, string key)
         {
-            while (snoozes.TryGetValue(appPath, out DateTime snoozeUntil))
+            while (snoozes.TryGetValue(key, out DateTime snoozeUntil))
             {
                 if (DateTime.UtcNow < snoozeUntil)
                 {
                     return true;
                 }
 
-                if (snoozes.TryRemove(new KeyValuePair<string, DateTime>(appPath, snoozeUntil)))
+                if (snoozes.TryRemove(new KeyValuePair<string, DateTime>(key, snoozeUntil)))
                 {
                     break;
                 }
             }
 
             return false;
+        }
+
+        internal static bool IsUnsafeSourceProfile(string path, string userSid)
+        {
+            if (string.IsNullOrEmpty(userSid)) return true;
+            if (userSid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20") return false;
+            try
+            {
+                using var profile = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + userSid);
+                if (profile?.GetValue("ProfileImagePath") is not string root) return true;
+                root = Environment.ExpandEnvironmentVariables(root);
+                string[] folders = ["Downloads", "Desktop", @"AppData\Local\Temp", @"AppData\Local\Microsoft\Windows\INetCache", @"AppData\Roaming\Microsoft\Windows\Start Menu"];
+                if (folders.Any(folder => path.StartsWith(Path.Combine(root, folder) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))) return true;
+                using var shell = Microsoft.Win32.Registry.Users.OpenSubKey(userSid + @"\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
+                foreach (string name in new[] { "Desktop", "{374DE290-123F-4565-9164-39C4925E467B}", "Start Menu", "Cache" })
+                {
+                    if (shell?.GetValue(name, null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames) is not string value) continue;
+                    value = value.Replace("%USERPROFILE%", root, StringComparison.OrdinalIgnoreCase)
+                        .Replace("%LOCALAPPDATA%", Path.Combine(root, "AppData", "Local"), StringComparison.OrdinalIgnoreCase)
+                        .Replace("%APPDATA%", Path.Combine(root, "AppData", "Roaming"), StringComparison.OrdinalIgnoreCase);
+                    value = Environment.ExpandEnvironmentVariables(value);
+                    if (value.Contains('%') || path.StartsWith(Path.TrimEndingDirectorySeparator(value) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                return false;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException) { return true; }
         }
 
         private static string ParseDirectionFromCode(int directionCode)
@@ -1002,7 +1073,11 @@ namespace MinimalFirewall
 
         public void Dispose()
         {
+            if (_disposed) return;
+            _disposed = true;
             Stop();
+            try { _eventWorkers?.Wait(TimeSpan.FromSeconds(5)); }
+            catch (AggregateException) { }
             GC.SuppressFinalize(this);
         }
     }

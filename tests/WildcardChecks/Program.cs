@@ -72,6 +72,10 @@ wildcard.RemotePorts = "443";
 Expect(getDescription(wildcard) != description, "Different scopes in the same folder must have different deletion tags.");
 
 // Invalid ports fail before any firewall write. The awaiting caller must see that failure.
+// The queue only accepts work from the policy owner, so claim that role for this in-memory check.
+var ownerProperty = typeof(FirewallActionsService).Assembly.GetType("MinimalFirewall.FirewallRuntime")!
+    .GetProperty("IsPolicyOwner", BindingFlags.NonPublic | BindingFlags.Static)!;
+ownerProperty.SetValue(null, true);
 wildcard.RemotePorts = "invalid";
 var logger = new UserActivityLogger();
 var data = new FirewallDataService(null!, null!, null!, null!);
@@ -87,6 +91,7 @@ Expect(worker.TakeLastOperationFailure() is ArgumentException, "The queue must r
 worker.Dispose();
 Expect(!await applyMatch(payload).WaitAsync(TimeSpan.FromSeconds(5)),
     "A wildcard rejected by the queue must report failure to the caller.");
+ownerProperty.SetValue(null, false);
 
 // Use an isolated config to check compatibility and expiry without touching the active firewall.
 var testDirectory = Directory.CreateTempSubdirectory("mfw-wildcard-checks-");
@@ -148,6 +153,7 @@ try
     using var importActions = new FirewallActionsService(null!, logger, null!, null!, null!, ignoreOnly, data);
     using var importWorker = new BackgroundFirewallTaskService(importActions, logger, ignoreOnly, data);
     importActions.BackgroundTaskService = importWorker;
+    ownerProperty.SetValue(null, true); // Imports are only accepted from the policy owner.
 
     const string import = """
         {"WildcardRules":[{"FolderPath":"C:\\Import","Action":"Block (Outbound)"}]}
@@ -187,6 +193,7 @@ try
     {
         Expect(ignoreOnly.GetRules().Count == 2, "Failed persistence must preserve the cached definitions.");
     }
+    ownerProperty.SetValue(null, false);
 }
 finally
 {

@@ -241,7 +241,7 @@ internal static class ColumnChecks
             DarkModeForms.Theme.Colors = DarkModeForms.Theme.GetSystemColors(dark ? 0 : 1);
             using var host = new Form { ClientSize = new Size(700, 480) };
             using var view = new WildcardRulesControl { Dock = DockStyle.Fill };
-            using var font = new Font(view.Font.FontFamily, view.Font.SizeInPoints * percent / 100f);
+            var font = new Font(view.Font.FontFamily, view.Font.SizeInPoints * percent / 100f);
             view.Font = font;
             host.Controls.Add(view);
             host.Show();

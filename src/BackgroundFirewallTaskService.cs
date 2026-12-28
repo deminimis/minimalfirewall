@@ -34,7 +34,7 @@ namespace MinimalFirewall
     public class BackgroundFirewallTaskService : IDisposable
     {
         private volatile bool _isDisposed = false;
-        private readonly BlockingCollection<FirewallTask> _taskQueue = [];
+        private readonly BlockingCollection<FirewallTask> _taskQueue = new(256);
         private readonly Task _worker;
         private readonly CancellationTokenSource _cancellationTokenSource = new();
         private readonly CancellationToken _shutdownToken;
@@ -63,7 +63,7 @@ namespace MinimalFirewall
         public event Action<int>? QueueCountChanged;
         public event Action<string>? StatusChanged;
         public event Action? WildcardRulesChanged;
-        public event Action<string>? RuleDecisionFailed;
+        public event Action<string>? OperationFailed;
 
         public BackgroundFirewallTaskService(
             FirewallActionsService actionsService,
@@ -88,47 +88,50 @@ namespace MinimalFirewall
         internal Task<bool> AddWildcardRuleAsync(WildcardRule rule) =>
             EnqueueAndWaitAsync(FirewallTaskType.AddWildcardRule, rule, "Saving wildcard definition...");
 
-        internal async Task ImportRulesAsync(ImportRulesPayload payload)
-        {
-            if (!await EnqueueAndWaitAsync(FirewallTaskType.ImportRules, payload, "Importing firewall rules..."))
-            {
-                throw new InvalidOperationException("The firewall task queue closed before the import could be confirmed.");
-            }
-        }
+        // Unlike EnqueueAndWaitAsync, throws the import's own error so the caller can show it.
+        internal Task ImportRulesAsync(ImportRulesPayload payload, CancellationToken token = default) =>
+            ExecuteTaskAsync(new FirewallTask(FirewallTaskType.ImportRules, payload, "Importing firewall rules..."), token);
 
         private async Task<bool> EnqueueAndWaitAsync(FirewallTaskType taskType, object payload, string description)
         {
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            EnqueueTask(new FirewallTask(taskType, payload, description)
+            if (!EnqueueTask(new FirewallTask(taskType, payload, description) { Completion = completion }))
             {
-                Completion = completion
-            });
+                return false;
+            }
 
             try
             {
                 return await completion.Task.WaitAsync(_shutdownToken);
             }
-            catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
+            catch (Exception)
             {
+                // Shutdown, or a failure the worker already recorded and logged.
                 return false;
             }
         }
 
-        public void EnqueueTask(FirewallTask task)
+        public bool EnqueueTask(FirewallTask task)
         {
+            if (!FirewallRuntime.CanQueueMutation())
+            {
+                if (!FirewallRuntime.IsRestartingElevated)
+                    RecordOperationFailure(new UnauthorizedAccessException("Unlock Minimal Firewall, then retry the operation."));
+                return false;
+            }
             // IsAddingCompleted itself throws if Dispose() raced ahead; rely on catches.
             if (_isDisposed)
             {
                 task.Completion?.TrySetResult(false);
-                return;
+                RecordOperationFailure(new ObjectDisposedException(nameof(BackgroundFirewallTaskService)));
+                return false;
             }
 
             Interlocked.Increment(ref _outstandingWork);
             bool added = false;
             try
             {
-                _taskQueue.Add(task);
-                added = true;
+                added = _taskQueue.TryAdd(task);
             }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
@@ -138,13 +141,23 @@ namespace MinimalFirewall
                 task.Completion?.TrySetResult(false);
                 Interlocked.Decrement(ref _outstandingWork);
                 SignalIdleIfQuiescent();
-                return;
+                RecordOperationFailure(new InvalidOperationException("The firewall task queue is full or stopping. Retry the operation."));
+                return false;
             }
 
             // Count post-Add can throw if Dispose() raced; task is genuinely queued
             // either way, so don't unwind the increment.
             try { SafeInvoke(QueueCountChanged, _taskQueue.Count); }
             catch (ObjectDisposedException) { }
+            return true;
+        }
+
+        internal async Task ExecuteTaskAsync(FirewallTask task, CancellationToken token = default)
+        {
+            token.ThrowIfCancellationRequested();
+            task.Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!EnqueueTask(task)) throw new InvalidOperationException("The firewall task could not be queued.");
+            await task.Completion.Task.WaitAsync(token).ConfigureAwait(false);
         }
 
         private async Task ProcessQueueAsync()
@@ -202,24 +215,24 @@ namespace MinimalFirewall
         {
             SafeInvoke(StatusChanged, task.Description);
             TaskResult result = TaskResult.None;
-            bool succeeded = false;
             Exception? failure = null;
 
             try
             {
-                if (_handlers.TryGetValue(task.TaskType, out var handler))
+                if (FirewallRuntime.UsesService)
+                {
+                    var response = await FirewallRuntime.Client!.ExecuteAsync(ServiceRequest.FromTask(task));
+                    FirewallRuntime.Client.NotifyState(response.State);
+                    result = new TaskResult(true, true);
+                }
+                else if (_handlers.TryGetValue(task.TaskType, out var handler))
                 {
                     result = await handler.HandleAsync(task.Payload);
-                    succeeded = true;
                 }
                 else
                 {
-                    _activityLogger.LogDebug($"[Warning] No handler registered for task type: {task.TaskType}");
+                    throw new InvalidOperationException($"No handler registered for task type: {task.TaskType}");
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                throw; // Allow main loop to catch this
             }
             catch (COMException comEx)
             {
@@ -258,7 +271,7 @@ namespace MinimalFirewall
                     _activityLogger.LogDebug("[Cache] Invalidated MFW Rules cache after rule changes.");
                 }
 
-                if (result.RequiresWildcardRefresh && (queueCount == 0 || task.TaskType == FirewallTaskType.ImportRules))
+                if (result.RequiresWildcardRefresh)
                 {
                     SafeInvoke(WildcardRulesChanged);
                 }
@@ -266,25 +279,13 @@ namespace MinimalFirewall
                 if (failure != null && (task.TaskType != FirewallTaskType.ImportRules || task.Completion == null))
                 {
                     RecordOperationFailure(failure);
-                    if (task.Payload is ApplyApplicationRulePayload { AutoAllowedPublisher: null or "" } or
-                        ApplyServiceRulePayload or ApplyUwpRulePayload ||
-                        task.Payload is ProcessPendingConnectionPayload pending && !SystemIcmpv6Rule.AppliesTo(pending.PendingConnection))
-                    {
-                        SafeInvoke(RuleDecisionFailed, failure.Message);
-                    }
                 }
 
                 SafeInvoke(QueueCountChanged, queueCount);
                 Interlocked.Decrement(ref _outstandingWork);
                 SignalIdleIfQuiescent();
-                if (task.TaskType == FirewallTaskType.ImportRules && failure != null)
-                {
-                    task.Completion?.TrySetException(failure);
-                }
-                else
-                {
-                    task.Completion?.TrySetResult(succeeded);
-                }
+                if (failure == null) task.Completion?.TrySetResult(true);
+                else task.Completion?.TrySetException(failure);
             }
         }
 
@@ -353,6 +354,7 @@ namespace MinimalFirewall
             {
                 _lastOperationFailure = exception;
             }
+            SafeInvoke(OperationFailed, exception.Message);
         }
 
         // Helper to prevent subscriber errors (UI crashes) from killing the service
@@ -476,7 +478,7 @@ namespace MinimalFirewall
                 [FirewallTaskType.RemoveWildcardDefinitionOnly] = new ActionHandler<DeleteWildcardRulePayload>(
                 p => _actionsService.RemoveWildcardDefinitionOnly(p.Wildcard), TaskResult.WildcardOnly),
                 [FirewallTaskType.DeleteallFirewallRules] = new ActionHandler<object>(
-                _ => _actionsService.DeleteallFirewallRules(), TaskResult.CacheOnly),
+                    _ => _actionsService.DeleteallFirewallRules(), TaskResult.CacheOnly),
                 [FirewallTaskType.ImportRules] = new ActionHandler<ImportRulesPayload>(
                  p => _actionsService.ImportRules(p.JsonContent, p.Replace), new TaskResult(true, true))
             };

@@ -70,6 +70,7 @@ namespace MinimalFirewall
 
         public void CleanupTemporaryRulesOnStartup()
         {
+            FirewallRuntime.EnsurePolicyWriter();
             // An allow-all rule belongs only to the process session that created it
             try
             {
@@ -175,6 +176,13 @@ namespace MinimalFirewall
 
         public void CreateTemporaryAllowAllOutbound(TimeSpan duration)
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(new() { Operation = ServiceOperation.TemporaryAllowAll, Number = checked((int)duration.TotalMinutes) });
+                return;
+            }
+            if (!FirewallRuntime.CanQueueMutation()) return;
+            FirewallRuntime.EnsurePolicyWriter();
             if (duration <= TimeSpan.Zero)
             {
                 throw new ArgumentOutOfRangeException(
@@ -280,6 +288,13 @@ namespace MinimalFirewall
 
         public void ApplyApplicationRuleChange(List<string> appPaths, string action, string? wildcardSourcePath = null, string? autoAllowedPublisher = null, string remoteAddresses = "*")
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(ServiceRequest.FromTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule,
+                    new ApplyApplicationRulePayload { AppPaths = appPaths, Action = action, WildcardSourcePath = wildcardSourcePath, AutoAllowedPublisher = autoAllowedPublisher })));
+                return;
+            }
+            FirewallRuntime.EnsurePolicyWriter();
             if (appPaths == null || appPaths.Count == 0)
             {
                 throw new ArgumentException("An executable path is required.");
@@ -414,6 +429,7 @@ namespace MinimalFirewall
 
         internal bool RepairLegacyUwpRulesOnStartup()
         {
+            FirewallRuntime.EnsurePolicyWriter();
             try
             {
                 var failures = FirewallRuleService.GetAllRulesMapped(rule =>
@@ -582,6 +598,7 @@ namespace MinimalFirewall
         private void ManageSystemRule(string ruleName, string description, string applicationName, string serviceName, int protocol, string remotePorts, string localPorts, bool enable,
             NET_FW_RULE_DIRECTION_ direction = NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT, NET_FW_ACTION_ action = NET_FW_ACTION_.NET_FW_ACTION_ALLOW)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             const string serviceHostName = "svchost.exe";
             bool isServiceHostRule = applicationName == serviceHostName;
             if (isServiceHostRule)
@@ -722,6 +739,22 @@ namespace MinimalFirewall
 
         public void SetBlockAllTraffic(bool enable)
         {
+            if (FirewallRuntime.UsesService)
+            {
+                try
+                {
+                    var response = FirewallRuntime.Client!.Execute(new() { Operation = ServiceOperation.SetBlockAllTraffic, Flag = enable });
+                    FirewallRuntime.Client.NotifyState(response.State);
+                }
+                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223) { }
+                catch (Exception ex)
+                {
+                    activityLogger.LogException("SetBlockAllTraffic", ex);
+                    SafeShowMessageBox(ex.Message, "Block All Traffic", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                return;
+            }
+            if (!FirewallRuntime.CanQueueMutation()) return;
             const string description =
                 "Blocks all network traffic, including allowed programs, until " +
                 "turned off from the Minimal Firewall tray menu.";
@@ -836,6 +869,7 @@ namespace MinimalFirewall
         // Thread-safe wrapper for MessageBox
         private static void SafeShowMessageBox(string text, string caption, MessageBoxButtons buttons, MessageBoxIcon icon)
         {
+            if (FirewallRuntime.IsService) throw new InvalidOperationException(caption + ": " + text);
             if (Application.OpenForms.Count > 0)
             {
                 var form = Application.OpenForms[0];
@@ -850,6 +884,18 @@ namespace MinimalFirewall
 
         public bool ToggleLockdown()
         {
+            if (FirewallRuntime.UsesService)
+            {
+                try
+                {
+                    var response = FirewallRuntime.Client!.Execute(new() { Operation = ServiceOperation.ToggleLockdown });
+                    FirewallRuntime.Client.NotifyState(response.State);
+                    return true;
+                }
+                catch (Exception ex) { activityLogger.LogException("ToggleLockdown", ex); return false; }
+            }
+            if (!FirewallRuntime.CanQueueMutation()) return false;
+            FirewallRuntime.EnsurePolicyWriter();
             FirewallRuleService.FirewallProfileState[] previousProfiles;
             bool wasLocked;
             try
@@ -1181,6 +1227,7 @@ namespace MinimalFirewall
 
         public void ProcessPendingConnection(PendingConnectionViewModel pending, string decision, TimeSpan duration = default, bool trustPublisher = false)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (pending == null) return;
             activityLogger.LogDebug($"Processing Pending Connection for '{pending.AppPath}'. Decision: {decision}, Duration: {duration}, Trust Publisher: {trustPublisher}");
             if (decision != "Ignore" && SystemIcmpv6Rule.AppliesTo(pending))
@@ -1205,7 +1252,7 @@ namespace MinimalFirewall
                 }
                 finally
                 {
-                    eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                    eventListenerService.ClearPendingNotification(pending);
                 }
                 return;
             }
@@ -1216,7 +1263,7 @@ namespace MinimalFirewall
             trustPublisher &= decision != "AllowLocalNetwork";
             if (decision != "Ignore")
             {
-                eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                eventListenerService.ClearPendingNotification(pending);
             }
             switch (decision)
             {
@@ -1244,8 +1291,10 @@ namespace MinimalFirewall
 
                 case "Ignore":
                     var ignoreDuration = duration > TimeSpan.Zero ? duration : longSnoozeDuration;
-                    eventListenerService.IgnoreNotificationsForApp(pending.AppPath, ignoreDuration);
-                    eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
+                    // The service keeps one user's Ignore from hiding alerts in other sessions.
+                    eventListenerService.IgnoreNotificationsForApp(pending.AppPath, ignoreDuration,
+                        pending.ServiceEventId == Guid.Empty ? null : pending.SourceSessionId, pending.SourceUserSid);
+                    eventListenerService.ClearPendingNotification(pending);
                     activityLogger.LogDebug($"Ignored Connection for {ignoreDuration}: {pending.Direction} for {pending.AppPath}");
                     break;
             }
@@ -1263,6 +1312,7 @@ namespace MinimalFirewall
 
         public void ReenablefirewallRules()
         {
+            FirewallRuntime.EnsurePolicyWriter();
             var allRules = FirewallRuleService.GetAllRules();
             try
             {
@@ -1389,6 +1439,7 @@ namespace MinimalFirewall
 
         public void SetGroupEnabledState(string groupName, bool isEnabled)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             INetFwRules? comRules = null;
             var rulesInGroup = new List<INetFwRule2>();
             INetFwPolicy2? firewallPolicy = null;
@@ -1806,6 +1857,12 @@ namespace MinimalFirewall
 
         public void DeleteallFirewallRules()
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(ServiceRequest.FromTask(new FirewallTask(FirewallTaskType.DeleteallFirewallRules, new object())));
+                return;
+            }
+            FirewallRuntime.EnsurePolicyWriter();
             try
             {
                 FirewallRuleService.DeleteallFirewallRules();
@@ -1845,6 +1902,7 @@ namespace MinimalFirewall
             string serviceName,
             WildcardRule rule)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             if (rule == null ||
                 rule.IsIgnore ||
                 string.IsNullOrWhiteSpace(appPath) ||
@@ -1965,8 +2023,8 @@ namespace MinimalFirewall
                 var vm = new AdvancedRuleViewModel
                 {
                     Name = ruleName,
-                    ApplicationName =
-                        string.IsNullOrEmpty(serviceName) ? appPath : string.Empty,
+                    // Always keep the program: "*" maps to no service and would otherwise match every program.
+                    ApplicationName = appPath,
                     ServiceName =
                         string.IsNullOrEmpty(serviceName) ||
                         serviceName == "*"
@@ -2151,12 +2209,13 @@ namespace MinimalFirewall
             string.Equals(name, CryptoRuleName, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(name, DhcpRuleName, StringComparison.OrdinalIgnoreCase);
 
-        public Task ImportRulesAsync(string jsonContent, bool replace) =>
+        public Task ImportRulesAsync(string jsonContent, bool replace, CancellationToken token = default) =>
             (BackgroundTaskService ?? throw new InvalidOperationException("The firewall task queue is unavailable."))
-                .ImportRulesAsync(new ImportRulesPayload { JsonContent = jsonContent, Replace = replace });
+                .ImportRulesAsync(new ImportRulesPayload { JsonContent = jsonContent, Replace = replace }, token);
 
         internal void ImportRules(string jsonContent, bool replace)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             using var document = JsonDocument.Parse(jsonContent);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)

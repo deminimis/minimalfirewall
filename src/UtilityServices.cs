@@ -1,10 +1,8 @@
 using DarkModeForms;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Security.Principal;
 using System.Text;
 using System.Threading;
-using System.Xml.Linq;
 using NetFwTypeLib;
 using System;
 
@@ -14,23 +12,26 @@ namespace MinimalFirewall
     {
         public static void ResetFirewall()
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(new ServiceRequest { Operation = ServiceOperation.ResetFirewall });
+                return;
+            }
+            FirewallRuntime.EnsurePolicyWriter();
             INetFwMgr? fwMgr = null;
             try
             {
-                var fwMgrType = Type.GetTypeFromProgID("HNetCfg.FwMgr");
-                if (fwMgrType != null)
-                {
-                    fwMgr = (INetFwMgr?)Activator.CreateInstance(fwMgrType);
-                    if (fwMgr != null)
-                    {
-                        fwMgr.RestoreDefaults();
-                        Debug.WriteLine("[AdminTask] Firewall reset to defaults using COM interface.");
-                    }
-                }
+                var fwMgrType = Type.GetTypeFromProgID("HNetCfg.FwMgr")
+                    ?? throw new InvalidOperationException("The Windows Firewall COM interface is unavailable.");
+                fwMgr = (INetFwMgr?)Activator.CreateInstance(fwMgrType)
+                    ?? throw new InvalidOperationException("Could not create the Windows Firewall COM interface.");
+                fwMgr.RestoreDefaults();
+                Debug.WriteLine("[AdminTask] Firewall reset to defaults using COM interface.");
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[AdminTask ERROR] Firewall reset failed: {ex.Message}");
+                if (FirewallRuntime.IsService) throw;
                 Messenger.MessageBox($"Could not reset Windows Firewall.\n\nError: {ex.Message}", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
             finally
@@ -44,6 +45,7 @@ namespace MinimalFirewall
 
         public static void SetAuditPolicy(bool enable)
         {
+            FirewallRuntime.EnsurePolicyWriter();
             string[] guids =
             [
                 "{0CCE9225-69AE-11D9-BED3-505054503030}",
@@ -173,9 +175,11 @@ namespace MinimalFirewall
                     string errors = errorBuilder.ToString();
 
                     Debug.WriteLine($"[AdminTask] Exit Code: {process.ExitCode}");
-                    if (!string.IsNullOrWhiteSpace(errors))
+                    if (process.ExitCode != 0 || !string.IsNullOrWhiteSpace(errors))
                     {
-                        Messenger.MessageBox($"An error occurred during an administrative task:\n\n{errors}", "Admin Task Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        string message = $"An administrative task failed (exit code {process.ExitCode}):\n\n{errors}";
+                        if (FirewallRuntime.IsService) throw new InvalidOperationException(message);
+                        Messenger.MessageBox(message, "Admin Task Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                 }
                 else
@@ -190,12 +194,14 @@ namespace MinimalFirewall
                     }
                     catch { /* Ignore errors if process already died */ }
 
+                    if (FirewallRuntime.IsService) throw new TimeoutException("An administrative task timed out.");
                     Messenger.MessageBox("An administrative task timed out and may not have completed successfully.", "Execution Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or ObjectDisposedException or InvalidOperationException)
             {
                 Debug.WriteLine($"[AdminTask FATAL ERROR] {ex}");
+                if (FirewallRuntime.IsService) throw;
                 Messenger.MessageBox($"A critical error occurred while trying to run an administrative task:\n\n{ex.Message}", "Execution Exception", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
@@ -203,131 +209,54 @@ namespace MinimalFirewall
 
     public class StartupService
     {
-        private const string TaskName = "MinimalFirewall Startup";
-        private const string TrayArgument = "-tray";
         private const string RegistryKeyPath = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-        private const int FileNotFound = unchecked((int)0x80070002);
-        private const int TaskCreateOrUpdate = 6;
-        private const int TaskLogonInteractiveToken = 3;
-        private static readonly XNamespace TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+        private const string AppName = "MinimalFirewall";
 
-        public string? SetStartup(bool isEnabled)
+        public bool IsStartupEnabled
         {
-            try
+            get
             {
-                var schedulerType = Type.GetTypeFromProgID("Schedule.Service", throwOnError: true)!;
-                dynamic scheduler = Activator.CreateInstance(schedulerType)!;
-                scheduler.Connect();
-                dynamic folder = scheduler.GetFolder("\\");
-
-                if (isEnabled)
-                {
-                    string appPath = Environment.ProcessPath ?? throw new InvalidOperationException("The executable path is unavailable.");
-                    using var identity = WindowsIdentity.GetCurrent();
-                    string userSid = identity.User?.Value ?? throw new InvalidOperationException("The current Windows user is unavailable.");
-                    XElement? task = ReadTask(folder);
-                    if (task == null || !MatchesStartupTask(task, appPath, userSid, identity.Name))
-                    {
-                        string xml = CreateStartupTask(appPath, userSid);
-                        folder.RegisterTask(TaskName, xml, TaskCreateOrUpdate, userSid, null, TaskLogonInteractiveToken, null);
-                    }
-                }
-                else
-                {
-                    try
-                    {
-                        folder.DeleteTask(TaskName, 0);
-                    }
-                    catch (Exception ex) when (ex.HResult == FileNotFound)
-                    {
-                        // The task is already removed.
-                    }
-                }
-
-                RemoveLegacyRunEntry();
-                return null;
-            }
-            catch (Exception ex) when (ex is COMException or UnauthorizedAccessException or
-                InvalidOperationException or System.Xml.XmlException)
-            {
-                Debug.WriteLine($"[Startup] Could not {(isEnabled ? "enable" : "disable")} startup: {ex}");
-                return ex.Message;
+                var hive = FirewallRuntime.UsesService || FirewallRuntime.IsService
+                    ? Microsoft.Win32.Registry.LocalMachine : Microsoft.Win32.Registry.CurrentUser;
+                using var key = hive.OpenSubKey(RegistryKeyPath);
+                return (key?.GetValue(AppName) is string value && !string.IsNullOrWhiteSpace(value)) ||
+                    (!FirewallRuntime.UsesService && !FirewallRuntime.IsService && ServiceInstallation.HasLegacyStartupTask);
             }
         }
 
-        private static XElement? ReadTask(dynamic folder)
+        public void SetStartup(bool isEnabled)
         {
-            try
+            if (FirewallRuntime.UsesService)
             {
-                string xml = folder.GetTask(TaskName).Xml;
-                return XElement.Parse(xml);
+                FirewallRuntime.Client!.Execute(new ServiceRequest { Operation = ServiceOperation.SetStartup, Flag = isEnabled });
+                return;
             }
-            catch (Exception ex) when (ex.HResult == FileNotFound)
+            FirewallRuntime.EnsurePolicyWriter();
+            if (FirewallRuntime.IsService)
             {
-                return null;
+                ServiceInstallation.SetSessionStartup(isEnabled);
+                return;
             }
+            ServiceInstallation.MigratePortableStartup(() =>
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegistryKeyPath, true);
+                string? command = isEnabled
+                    ? $"\"{Environment.ProcessPath ?? throw new InvalidOperationException("The application executable path is unavailable.")}\" -tray"
+                    : null;
+                if (command != null) key.SetValue(AppName, command, Microsoft.Win32.RegistryValueKind.String);
+                else key.DeleteValue(AppName, false);
+                if (!Equals(key.GetValue(AppName), command))
+                    throw new IOException("Could not verify the per-user startup registration.");
+            });
         }
 
-        private static bool MatchesStartupTask(XElement task, string appPath, string userSid, string userName)
+        public void VerifyAndCorrectStartupTaskPath()
         {
-            XNamespace ns = TaskNamespace;
-            var trigger = task.Element(ns + "Triggers")?.Element(ns + "LogonTrigger");
-            var principal = task.Element(ns + "Principals")?.Element(ns + "Principal");
-            var action = task.Element(ns + "Actions")?.Element(ns + "Exec");
-            var settings = task.Element(ns + "Settings");
-
-            return (bool?)settings?.Element(ns + "Enabled") != false
-                && (bool?)settings?.Element(ns + "DisallowStartIfOnBatteries") == false
-                && (bool?)settings?.Element(ns + "StopIfGoingOnBatteries") == false
-                && (string?)settings?.Element(ns + "ExecutionTimeLimit") == "PT0S"
-                && (bool?)trigger?.Element(ns + "Enabled") != false
-                && IsTaskUser((string?)trigger?.Element(ns + "UserId"), userSid, userName)
-                && IsTaskUser((string?)principal?.Element(ns + "UserId"), userSid, userName)
-                && (string?)principal?.Element(ns + "LogonType") == "InteractiveToken"
-                && (string?)principal?.Element(ns + "RunLevel") == "HighestAvailable"
-                && string.Equals((string?)action?.Element(ns + "Command"), appPath, StringComparison.OrdinalIgnoreCase)
-                && (string?)action?.Element(ns + "Arguments") == TrayArgument;
-        }
-
-        private static bool IsTaskUser(string? taskUser, string userSid, string userName)
-        {
-            return string.Equals(taskUser, userSid, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(taskUser, userName, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string CreateStartupTask(string appPath, string userSid)
-        {
-            XNamespace ns = TaskNamespace;
-            return new XElement(ns + "Task", new XAttribute("version", "1.2"),
-                new XElement(ns + "Triggers",
-                    new XElement(ns + "LogonTrigger",
-                        new XElement(ns + "UserId", userSid))),
-                new XElement(ns + "Principals",
-                    new XElement(ns + "Principal", new XAttribute("id", "Author"),
-                        new XElement(ns + "UserId", userSid),
-                        new XElement(ns + "LogonType", "InteractiveToken"),
-                        new XElement(ns + "RunLevel", "HighestAvailable"))),
-                new XElement(ns + "Settings",
-                    new XElement(ns + "DisallowStartIfOnBatteries", false),
-                    new XElement(ns + "StopIfGoingOnBatteries", false),
-                    new XElement(ns + "ExecutionTimeLimit", "PT0S")),
-                new XElement(ns + "Actions", new XAttribute("Context", "Author"),
-                    new XElement(ns + "Exec",
-                        new XElement(ns + "Command", appPath),
-                        new XElement(ns + "Arguments", TrayArgument)))).ToString();
-        }
-
-        private static void RemoveLegacyRunEntry()
-        {
-            try
-            {
-                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegistryKeyPath, writable: true);
-                key?.DeleteValue("MinimalFirewall", throwOnMissingValue: false);
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
-            {
-                Debug.WriteLine($"[Startup] Failed to remove old registry entry: {ex.Message}");
-            }
+            if (FirewallRuntime.UsesService || !FirewallRuntime.IsPolicyOwner || FirewallRuntime.IsService) return;
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegistryKeyPath);
+            string? command = key?.GetValue(AppName) as string;
+            if (ServiceInstallation.HasLegacyStartupTask ||
+                (command != null && command != $"\"{Environment.ProcessPath}\" -tray")) SetStartup(true);
         }
     }
 

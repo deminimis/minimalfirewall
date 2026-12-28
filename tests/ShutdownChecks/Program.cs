@@ -18,6 +18,7 @@ internal static class ShutdownChecks
             if (args.Cancel)
                 throw new InvalidOperationException("Windows shutdown must not be canceled.");
         }
+        LockdownDisplayChecks.Run();
         Console.WriteLine("Windows shutdown checks passed.");
     }
 }

@@ -18,6 +18,23 @@ namespace MinimalFirewall
 
         private Dictionary<WildcardRule, (Regex? FolderRegex, Regex? ExeRegex)> _regexCache = [];
 
+        // Version folders (app-1.0.9015, 120.0.6099.71) change on every update, so a wildcard on them stops
+        // matching. Suggest the stable parent instead, but never a drive root or a shared system folder,
+        // where a wildcard would cover unrelated programs.
+        private static readonly Regex VersionFolder = new(
+            @"^(?:.*[-_])?\d+(?:[._-]\d+)+$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly string[] BroadFolders =
+        [
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+        ];
+
         public WildcardRuleService()
             : this(ConfigPathManager.GetConfigPath("wildcard_rules.json"))
         {
@@ -31,6 +48,7 @@ namespace MinimalFirewall
 
         public List<WildcardRule> GetRules()
         {
+            if (FirewallRuntime.UsesService) LoadRules();
             _lock.EnterReadLock();
             try
             {
@@ -197,6 +215,7 @@ namespace MinimalFirewall
 
         private void SaveRules()
         {
+            if (FirewallRuntime.IsInitialized) FirewallRuntime.EnsurePolicyWriter();
             try
             {
                 string json = JsonSerializer.Serialize(_rules, WildcardRuleJsonContext.Default.ListWildcardRule);
@@ -261,23 +280,6 @@ namespace MinimalFirewall
 
             return (folderRegex, exeRegex);
         }
-
-        // Version folders (app-1.0.9015, 120.0.6099.71) change on every update, so a wildcard on them stops
-        // matching. Suggest the stable parent instead, but never a drive root or a shared system folder,
-        // where a wildcard would cover unrelated programs.
-        private static readonly Regex VersionFolder = new(
-            @"^(?:.*[-_])?\d+(?:[._-]\d+)+$",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled);
-        private static readonly string[] BroadFolders =
-        [
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-        ];
 
         public static string? SuggestFolder(string? exePath)
         {

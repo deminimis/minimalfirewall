@@ -1,0 +1,141 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading.Channels;
+using Microsoft.Win32.SafeHandles;
+
+namespace MinimalFirewall;
+
+internal sealed class ServiceWildcardMonitor : IDisposable
+{
+    private readonly Func<string, WildcardRule?> _match;
+    private readonly Action<string, WildcardRule> _apply;
+    private readonly Action<Exception> _onError;
+    private readonly CancellationTokenSource _stop = new();
+    private readonly Channel<int> _pending = Channel.CreateBounded<int>(new BoundedChannelOptions(256)
+    {
+        SingleReader = true,
+        FullMode = BoundedChannelFullMode.Wait
+    });
+    private ProcessStartTrace? _watcher;
+    private Task? _worker;
+    private int _rescan;
+    private int _disposed;
+    // Only the worker resolves process IDs, so one buffer serves every process start.
+    private readonly char[] _path = new char[32768];
+
+    internal ServiceWildcardMonitor(Func<string, WildcardRule?> match,
+        Action<string, WildcardRule> apply, Action<Exception> onError)
+    {
+        _match = match;
+        _apply = apply;
+        _onError = onError;
+    }
+
+    internal void Start()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (_worker != null) return;
+        var watcher = new ProcessStartTrace(ProcessStarted, Report);
+        _watcher = watcher;
+        CancellationToken stop = _stop.Token;
+        _worker = Task.Run(() => RunAsync(stop));
+        try { watcher.Start(); Refresh(); }
+        catch { Dispose(); throw; }
+    }
+
+    internal void Refresh()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return;
+        Interlocked.Exchange(ref _rescan, 1);
+        _pending.Writer.TryWrite(0); // Wake an idle consumer; a full channel already wakes it.
+    }
+
+    internal void ApplyPath(string path)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            WildcardRule? rule = _match(path);
+            if (rule != null) _apply(path, rule);
+        }
+        catch (Exception ex) { Report(ex); }
+    }
+
+    private void ProcessStarted(int processId)
+    {
+        if (processId > 0 && !_pending.Writer.TryWrite(processId)
+            && Interlocked.Exchange(ref _rescan, 1) == 0)
+            Report(new InvalidOperationException("The process-start queue is full; current processes will be rescanned."));
+    }
+
+    private async Task RunAsync(CancellationToken stop)
+    {
+        try
+        {
+            while (await _pending.Reader.WaitToReadAsync(stop).ConfigureAwait(false))
+            {
+                int batch = 0;
+                while (batch++ < 256 && _pending.Reader.TryRead(out int processId))
+                {
+                    stop.ThrowIfCancellationRequested();
+                    if (processId > 0) ApplyProcess(processId);
+                }
+                if (Interlocked.Exchange(ref _rescan, 0) != 0)
+                {
+                    try { ScanCurrentProcesses(stop); }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
+                    catch (Exception ex) { Report(ex); }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception ex) { Report(ex); }
+    }
+
+    private void ScanCurrentProcesses(CancellationToken stop)
+    {
+        Process[] processes = Process.GetProcesses();
+        try
+        {
+            foreach (var process in processes)
+            {
+                stop.ThrowIfCancellationRequested();
+                ApplyProcess(process.Id);
+            }
+        }
+        finally { foreach (var process in processes) process.Dispose(); }
+    }
+
+    internal void ApplyProcess(int processId)
+    {
+        using var process = OpenProcess(0x1000, false, processId);
+        if (process.IsInvalid) return; // Exited or protected processes are expected.
+        int length = _path.Length;
+        if (QueryFullProcessImageName(process, 0, _path, ref length)) ApplyPath(new string(_path, 0, length));
+    }
+
+    private void Report(Exception error)
+    {
+        try { _onError(error); }
+        catch (Exception) { Trace.TraceError(error.ToString()); }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _watcher?.Dispose(); // First: stopping delivers the last events, which a closed queue would report as full.
+        _stop.Cancel();
+        _pending.Writer.TryComplete();
+        if (_worker != null && !_worker.Wait(TimeSpan.FromSeconds(2)))
+            Report(new TimeoutException("Draining the process-start monitor exceeded two seconds."));
+        _stop.Dispose();
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags,
+        [Out] char[] path, ref int length);
+}

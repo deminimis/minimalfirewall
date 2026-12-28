@@ -98,6 +98,7 @@ namespace MinimalFirewall
 
         private void Save()
         {
+            if (FirewallRuntime.IsInitialized && !FirewallRuntime.IsPolicyOwner) return;
             lock (_lock)
             {
                 try
@@ -115,6 +116,7 @@ namespace MinimalFirewall
 
         public List<string> GetTrustedPublishers()
         {
+            if (FirewallRuntime.UsesService) _trustedPublishers = Load();
             lock (_lock)
             {
                 return _trustedPublishers.OrderBy(p => p).ToList();
@@ -136,6 +138,13 @@ namespace MinimalFirewall
 
         public void Add(string publisherName)
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(new() { Operation = ServiceOperation.AddPublisher, Text = publisherName });
+                _trustedPublishers = Load();
+                return;
+            }
+            if (FirewallRuntime.IsInitialized) FirewallRuntime.EnsurePolicyWriter();
             if (string.IsNullOrEmpty(publisherName))
             {
                 return;
@@ -152,6 +161,13 @@ namespace MinimalFirewall
 
         public void Remove(string publisherName)
         {
+            if (FirewallRuntime.UsesService)
+            {
+                FirewallRuntime.Client!.Execute(new() { Operation = ServiceOperation.RemovePublisher, Text = publisherName });
+                _trustedPublishers = Load();
+                return;
+            }
+            if (FirewallRuntime.IsInitialized) FirewallRuntime.EnsurePolicyWriter();
             lock (_lock)
             {
                 if (_trustedPublishers.Remove(publisherName))

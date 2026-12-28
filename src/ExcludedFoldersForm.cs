@@ -65,7 +65,7 @@ namespace MinimalFirewall
             {
                 string selectedPath = dialog.SelectedPath;
 
-                var folders = _appSettings.AutoAllowExclusions;
+                var folders = _appSettings.AutoAllowExclusions.ToList();
                 if (folders == null)
                 {
                     folders = [];
@@ -75,7 +75,7 @@ namespace MinimalFirewall
                 if (!folders.Any(f => string.Equals(f, selectedPath, StringComparison.OrdinalIgnoreCase)))
                 {
                     folders.Add(selectedPath);
-                    _appSettings.QueueSave();
+                    _appSettings.AutoAllowExclusions = folders;
                     LoadFolders();
                 }
             }
@@ -95,14 +95,14 @@ namespace MinimalFirewall
                 if (result == DialogResult.Yes)
                 {
                     var selectedItems = foldersListBox.SelectedItems.Cast<string>().ToList();
-                    var folders = _appSettings.AutoAllowExclusions;
+                    var folders = _appSettings.AutoAllowExclusions.ToList();
 
                     foreach (var folder in selectedItems)
                     {
                         folders.Remove(folder);
                     }
 
-                    _appSettings.QueueSave();
+                    _appSettings.AutoAllowExclusions = folders;
                     LoadFolders();
                 }
             }

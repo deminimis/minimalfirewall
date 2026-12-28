@@ -106,11 +106,14 @@ namespace MinimalFirewall
                 Invoke(new Action(OnSystemChangesUpdated));
                 return;
             }
+            if (statusLabel.Text.StartsWith("Audit refresh failed: ", StringComparison.Ordinal)) statusLabel.Text = "Ready";
             if (Visible)
             {
                 ApplySearchFilter();
             }
         }
+
+        internal void ShowRefreshError(string message) => OnStatusTextChanged("Audit refresh failed: " + message);
 
         private void OnStatusTextChanged(string text)
         {
