@@ -100,7 +100,7 @@ internal static class PopupChecks
             using (var confirmation = Messenger.CreateMessageDialog(warning, "Confirm Allow", MsgIcon.Warning,
                 MessageBoxButtons.YesNo, dark, MessageBoxDefaultButton.Button2))
             {
-                using var font = new Font(confirmation.Font.FontFamily, confirmation.Font.SizeInPoints * percent / 100f);
+                var font = new Font(confirmation.Font.FontFamily, confirmation.Font.SizeInPoints * percent / 100f);
                 confirmation.Font = font;
                 confirmation.Show();
                 ValidateLayout(confirmation);
@@ -108,7 +108,7 @@ internal static class PopupChecks
             }
             using (var status = new StatusForm("Scanning firewall rules and application identities, please wait...", settings))
             {
-                using var font = new Font(status.Font.FontFamily, status.Font.SizeInPoints * percent / 100f);
+                var font = new Font(status.Font.FontFamily, status.Font.SizeInPoints * percent / 100f);
                 status.Font = font;
                 status.Show();
                 status.UpdateProgress(100);
@@ -126,7 +126,7 @@ internal static class PopupChecks
             // The editor reads groups; no action service is called unless a user saves a rule.
             using (var editor = new CreateAdvancedRuleForm(null!, rule, settings))
             {
-                using var font = new Font(editor.Font.FontFamily, editor.Font.SizeInPoints * percent / 100f);
+                var font = new Font(editor.Font.FontFamily, editor.Font.SizeInPoints * percent / 100f);
                 editor.Font = font;
                 editor.Show();
                 ValidateLayout(editor);
@@ -147,7 +147,7 @@ internal static class PopupChecks
                 RemoteAddress = "192.0.2.1", RemotePort = "443"
             }, dark))
             {
-                using var font = new Font(notification.Font.FontFamily, notification.Font.SizeInPoints * percent / 100f);
+                var font = new Font(notification.Font.FontFamily, notification.Font.SizeInPoints * percent / 100f);
                 notification.Font = font;
                 notification.Show();
                 ValidateLayout(notification);

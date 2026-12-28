@@ -108,7 +108,7 @@ internal static class Program
             form.Show();
             MainForm.RefreshAllThemedControls(form);
             view.ApplyThemeFixes();
-            using var displayFont = new Font(view.Font.FontFamily, view.Font.SizeInPoints * percent / 100f);
+            var displayFont = new Font(view.Font.FontFamily, view.Font.SizeInPoints * percent / 100f);
             view.Font = displayFont;
 
             var snapshot = ApplicationEntry.Build([first, second, conflict], [attempt, observedOnly]);
