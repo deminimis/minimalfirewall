@@ -71,6 +71,8 @@ namespace MinimalFirewall
         private System.Windows.Forms.Timer? _trayBlinkTimer;
         private System.Windows.Forms.Timer? _fadeTimer;
         private bool _trayBlinkState = false;
+        // What the lockdown button last showed. A click acts on this state, not on one the user has not seen yet.
+        private bool? _shownLockdown;
         private const int BaseMainTabItemWidth = 44;
         private const int BaseMainTabItemHeight = 172;
         private volatile bool _isWindowsShuttingDown;
@@ -264,6 +266,7 @@ namespace MinimalFirewall
         private async Task ChangeServiceAsync(bool install)
         {
             if (_changingService) return;
+            if (!install && !ConfirmLockdownWithoutPopups("uninstalling the service")) return;
             _changingService = true;
             Enabled = false;
             notifyIcon.ContextMenuStrip!.Enabled = false;
@@ -436,6 +439,11 @@ namespace MinimalFirewall
             {
                 Text = FirewallRuntime.UsesService ? "Minimal Firewall — connecting to service" : "Minimal Firewall — read-only (Unlock or install service)";
                 FirewallRuntime.Client?.Start();
+                if (!FirewallRuntime.UsesService && MainViewModel.IsLockedDown)
+                {
+                    notifyIcon?.ShowBalloonTip(5000, "Lockdown Mode is on",
+                        "Blocked programs get no popup in read-only mode. Choose Unlock in the tray menu.", ToolTipIcon.Warning);
+                }
             }
 
             string versionInfo = "Version " + Assembly.GetExecutingAssembly().GetName()?.Version?.ToString(3);
@@ -701,8 +709,8 @@ namespace MinimalFirewall
             if (notifyIcon != null)
             {
                 _trayBlinkState = !_trayBlinkState;
-                // alternate icons to flash
-                notifyIcon.Icon = _trayBlinkState ? _unlockedTrayIcon : _defaultTrayIcon;
+                // alternate icons to flash; the red icon means that Lockdown is off
+                notifyIcon.Icon = _trayBlinkState ? _alertTrayIcon : _defaultTrayIcon;
             }
         }
 
@@ -1354,7 +1362,24 @@ namespace MinimalFirewall
 
         private void ExitApplication(object? sender, EventArgs e)
         {
-            Application.Exit();
+            if (ConfirmLockdownWithoutPopups("closing Minimal Firewall")) Application.Exit();
+        }
+
+        // Lockdown lives in Windows Firewall, so it keeps blocking when nothing is left to show popups.
+        private bool ConfirmLockdownWithoutPopups(string action)
+        {
+            if (!MainViewModel.IsLockedDown) return true;
+            var answer = Messenger.MessageBox(
+                "Lockdown Mode is on and stays on after " + action + ". Programs without an Allow rule will be blocked without a popup.\n\n" +
+                "Turn Lockdown Mode off first?",
+                "Lockdown Mode is on", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning,
+                defaultButton: MessageBoxDefaultButton.Button3);
+            if (answer != DialogResult.Yes) return answer == DialogResult.No;
+            // The state may have changed while the question was open.
+            if (!MainViewModel.IsLockedDown) return true;
+            bool changed = _mainViewModel.ToggleLockdownMode();
+            UpdateTrayStatus();
+            return changed;
         }
 
         private void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
@@ -1384,6 +1409,12 @@ namespace MinimalFirewall
                 Hide();
                 notifyIcon?.Visible = true;
                 _ = PrepareForTrayAsync();
+                return;
+            }
+
+            if (e.CloseReason == CloseReason.UserClosing && !ConfirmLockdownWithoutPopups("closing Minimal Firewall"))
+            {
+                e.Cancel = true;
                 return;
             }
 
@@ -1838,6 +1869,13 @@ namespace MinimalFirewall
         {
             bool wasLocked = MainViewModel.IsLockedDown;
 
+            // Also drops a second click made while the first change was still running, which would undo it.
+            if (_shownLockdown is bool shown && shown != wasLocked)
+            {
+                UpdateTrayStatus();
+                return;
+            }
+
             if (!_mainViewModel.ToggleLockdownMode())
             {
                 UpdateTrayStatus();
@@ -1939,7 +1977,8 @@ namespace MinimalFirewall
             bool isDark = IsDarkModeEnabled;
             if (button.Name == "lockdownButton")
             {
-                imageToDraw = MainViewModel.IsLockedDown ?
+                _shownLockdown = MainViewModel.IsLockedDown;
+                imageToDraw = _shownLockdown.Value ?
                     _lockedGreenIcon : (isDark ? _unlockedWhiteIcon : appImageList.Images["unlocked.png"]);
             }
             else if (button.Name == "rescanButton")
