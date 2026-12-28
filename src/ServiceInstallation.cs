@@ -180,7 +180,8 @@ internal static class ServiceInstallation
         string sourceExecutable = Environment.ProcessPath ?? throw new InvalidOperationException("The executable path is unavailable.");
         if (!string.Equals(Path.GetFileName(sourceExecutable), "MinimalFirewall.exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Run installation from MinimalFirewall.exe.");
-        string sourceDirectory = Path.GetDirectoryName(sourceExecutable)!;
+        string sourceDirectory = ResolveDirectory(Path.GetDirectoryName(sourceExecutable)!);
+        sourceExecutable = Path.Combine(sourceDirectory, Path.GetFileName(sourceExecutable));
         RejectReparsePoints(sourceDirectory);
 #pragma warning disable IL3000 // An empty assembly location intentionally identifies a single-file bundle.
         bool bundled = string.IsNullOrEmpty(Assembly.GetExecutingAssembly().Location);
@@ -279,7 +280,7 @@ internal static class ServiceInstallation
 
     private static void MigratePolicy(string sourceDirectory)
     {
-        sourceDirectory = Path.GetFullPath(sourceDirectory);
+        sourceDirectory = ResolveDirectory(sourceDirectory);
         RejectReparsePoints(sourceDirectory);
         foreach (string name in PolicyFiles)
         {
@@ -343,6 +344,10 @@ internal static class ServiceInstallation
                 throw new UnauthorizedAccessException($"Installation path allows untrusted writes: {path}");
         }
     }
+
+    // mise starts the app through a "latest" junction. The checks then apply to the real directory.
+    internal static string ResolveDirectory(string path) =>
+        Directory.ResolveLinkTarget(path, returnFinalTarget: true)?.FullName ?? Path.GetFullPath(path);
 
     private static void RejectReparsePoints(string path)
     {

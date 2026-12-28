@@ -27,6 +27,16 @@ internal static class InstallationChecks
                 throw new InvalidOperationException("Only declared runtime dependencies may be staged as SYSTEM code.");
             var bundle = ServiceInstallation.SelectRuntimeFiles(executable, bundled: true);
             if (!bundle.SequenceEqual(new[] { executable })) throw new InvalidOperationException("A single-file bundle must not promote loose DLLs.");
+            string link = directory + "-latest";
+            using (var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{directory}\"") { CreateNoWindow = true })!) mklink.WaitForExit();
+            try
+            {
+                if (!Directory.Exists(link)) throw new InvalidOperationException("The junction fixture was not created.");
+                if (!string.Equals(ServiceInstallation.ResolveDirectory(link), directory, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(ServiceInstallation.ResolveDirectory(directory), directory, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Installing through a junction must use the real directory.");
+            }
+            finally { if (Directory.Exists(link)) Directory.Delete(link); }
             string userDirectory = Path.Combine(directory, "user-preferences");
             Directory.CreateDirectory(userDirectory);
             File.WriteAllText(Path.Combine(directory, "settings.json"), "legacy settings");
