@@ -12,6 +12,7 @@ internal static class Program
         File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "settings.json"), "{}");
         if (!args.Contains("--columns"))
         {
+            UwpPackageChecks.Run();
             ConnectionEventChecks.RunAsync().GetAwaiter().GetResult();
         }
         if (args.Contains("--connection-events"))

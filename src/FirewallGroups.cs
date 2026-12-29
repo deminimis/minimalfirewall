@@ -39,10 +39,13 @@ namespace MinimalFirewall.Groups
                     {
                         foreach (var rule in _rules)
                         {
-                            rule.Enabled = value;
+                            if (!value || !FirewallPackageScope.IsUnscopedUwpRule(rule))
+                            {
+                                rule.Enabled = value;
+                            }
                         }
 
-                        _isEnabled = value;
+                        _isEnabled = value && _rules.All(rule => rule.Enabled);
                         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsEnabled)));
                     }
                     catch (Exception ex)

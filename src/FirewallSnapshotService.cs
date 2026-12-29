@@ -17,25 +17,29 @@ namespace MinimalFirewall
             _snapshotPath = ConfigPathManager.GetConfigPath("known_state.json");
         }
 
-        public HashSet<string> LoadSnapshot()
+        internal (HashSet<string> Names, bool Exists, bool Read) LoadSnapshot()
         {
             lock (_fileLock)
             {
                 try
                 {
-                    if (File.Exists(_snapshotPath))
-                    {
-                        using var stream = new FileStream(_snapshotPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-
-                        return JsonSerializer.Deserialize(stream, SnapshotContext.Default.HashSetString)
-                               ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    }
+                    using var stream = new FileStream(_snapshotPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    var names = JsonSerializer.Deserialize(stream, SnapshotContext.Default.HashSetString);
+                    return (names ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase), true, names != null);
+                }
+                catch (FileNotFoundException)
+                {
+                    return (new HashSet<string>(StringComparer.OrdinalIgnoreCase), false, false);
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    return (new HashSet<string>(StringComparer.OrdinalIgnoreCase), false, false);
                 }
                 catch (Exception ex)
                 {
                     Debug.WriteLine($"Failed to load snapshot: {ex.Message}");
+                    return (new HashSet<string>(StringComparer.OrdinalIgnoreCase), File.Exists(_snapshotPath), false);
                 }
-                return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             }
         }
 
@@ -80,13 +84,6 @@ namespace MinimalFirewall
             }
         }
 
-        public bool SnapshotExists()
-        {
-            lock (_fileLock)
-            {
-                return File.Exists(_snapshotPath);
-            }
-        }
     }
 
     [JsonSourceGenerationOptions(WriteIndented = true)]

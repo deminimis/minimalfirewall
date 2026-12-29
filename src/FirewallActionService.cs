@@ -6,7 +6,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Windows.Forms;
 using System.Threading.Tasks;
-using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Diagnostics;
 using System;
@@ -33,10 +32,9 @@ namespace MinimalFirewall
         private readonly WildcardRuleService _wildcardRuleService = wildcardRuleService;
         private readonly FirewallDataService _dataService = dataService;
 
-        
-
-        // Timer cleanup management
-        private readonly ConcurrentDictionary<string, System.Threading.Timer> _temporaryRuleTimers = new();
+        private System.Threading.Timer? _temporaryRuleCleanupTimer;
+        private int _temporaryCleanupInProgress;
+        private bool _legacyTemporaryRulesCleaned;
         private bool _disposed;
 
         // COM Type caching for performance
@@ -46,8 +44,6 @@ namespace MinimalFirewall
         private const string DhcpRuleName = "Minimal Firewall System - DHCP Client";
         private const string BlockAllOutboundRuleName = "Minimal Firewall System - Block All Outbound";
         private const string BlockAllInboundRuleName = "Minimal Firewall System - Block All Inbound";
-        private const string TemporaryRulePrefix = "MFW - Temp Allow - ";
-        private const string TemporaryAllowAllRulePrefix = TemporaryRulePrefix + "All Outbound - ";
 
         public BackgroundFirewallTaskService? BackgroundTaskService { get; set; }
 
@@ -65,11 +61,7 @@ namespace MinimalFirewall
             {
                 if (disposing)
                 {
-                    foreach (var timer in _temporaryRuleTimers.Values)
-                    {
-                        timer.Dispose();
-                    }
-                    _temporaryRuleTimers.Clear();
+                    _temporaryRuleCleanupTimer?.Dispose();
                     LockdownGuard.Dispose();
                 }
                 _disposed = true;
@@ -83,90 +75,66 @@ namespace MinimalFirewall
             {
                 RemoveTemporaryAllowAllRules();
             }
-            catch (Exception ex) when (
-                ex is COMException or
-                InvalidOperationException or
-                UnauthorizedAccessException)
+            catch (Exception ex)
             {
                 activityLogger.LogException(
                     "CleanupTemporaryAllowAllRulesOnStartup",
                     ex);
             }
 
-            var expiredRules = _temporaryRuleManager.GetExpiredRules();
+            CleanupTemporaryRules();
+            var retryInterval = TimeSpan.FromSeconds(5);
+            _temporaryRuleCleanupTimer ??= new System.Threading.Timer(
+                _ => CleanupTemporaryRules(), null, retryInterval, retryInterval);
+        }
 
-            if (expiredRules.Count != 0)
+        private void CleanupTemporaryRules()
+        {
+            if (Interlocked.Exchange(ref _temporaryCleanupInProgress, 1) != 0)
+                return;
+
+            try
             {
-                var ruleNamesToRemove = expiredRules.Keys.ToList();
-
-                try
+                if (!_legacyTemporaryRulesCleaned)
                 {
-                    FirewallRuleService.DeleteRulesByName(ruleNamesToRemove);
-
-                    foreach (var ruleName in ruleNamesToRemove)
+                    try
                     {
-                        _temporaryRuleManager.Remove(ruleName);
-
-                        if (_temporaryRuleTimers.TryRemove(
-                                ruleName,
-                                out var timer))
-                        {
-                            timer.Dispose();
-                        }
+                        // Older releases created persistent rules without a durable
+                        // cleanup task. Revoke those grants on upgrade.
+                        var legacy = FirewallRuleService.DeleteTemporaryRules([], includeLegacy: true);
+                        if (legacy.Count != 0)
+                            _dataService.InvalidateRuleCache();
+                        _temporaryRuleManager.Remove(legacy);
+                        _legacyTemporaryRulesCleaned = true;
                     }
+                    catch (Exception ex)
+                    {
+                        activityLogger.LogException("Cleanup legacy temporary rules", ex);
+                    }
+                }
 
-                    activityLogger.LogDebug(
-                        $"Cleaned up {ruleNamesToRemove.Count} " +
-                        "expired temporary rules on startup.");
-                }
-                catch (Exception ex) when (
-                    ex is COMException or
-                    InvalidOperationException or
-                    UnauthorizedAccessException)
-                {
-                    // Keep the tracking records so cleanup can retry next startup
-                    activityLogger.LogException(
-                        "CleanupTemporaryRulesOnStartup",
-                        ex);
-                }
+                // Invalidate even if Task Scheduler already removed the native rule.
+                _temporaryRuleManager.CleanupExpired(name =>
+                    {
+                        FirewallRuleService.DeleteTemporaryRules([name]);
+                        _dataService.InvalidateRuleCache();
+                    },
+                    (name, ex) => activityLogger.LogException($"Deleting temporary rule '{name}'", ex));
             }
-
-            // Re-arm temporary rules that remain active after an application restart
-            foreach (var (ruleName, expiryUtc) in
-                     _temporaryRuleManager.GetActiveRules())
+            catch (Exception ex)
             {
-                if (_temporaryRuleTimers.ContainsKey(ruleName))
-                {
-                    continue;
-                }
-
-                TimeSpan remaining = expiryUtc - DateTime.UtcNow;
-
-                if (remaining < TimeSpan.Zero)
-                {
-                    remaining = TimeSpan.Zero;
-                }
-
-                try
-                {
-                    SetupRuleTimer(ruleName, remaining);
-                }
-                catch (Exception ex) when (
-                    ex is ArgumentException or
-                    ArgumentOutOfRangeException or
-                    InvalidOperationException)
-                {
-                    activityLogger.LogException(
-                        $"Re-arm temporary rule timer '{ruleName}'",
-                        ex);
-                }
+                activityLogger.LogException("Cleanup temporary rules", ex);
+            }
+            finally
+            {
+                Volatile.Write(ref _temporaryCleanupInProgress, 0);
             }
         }
 
-        // The allow-all rule disables lockdown for every program, so it must not
-        // survive an application exit or a restart.
+        // End allow-all on an orderly exit as well as at its scheduled deadline.
         private int _allowAllExitHookInstalled;
         private int _allowAllOperationInProgress;
+        private readonly object _allowAllLock = new();
 
         private void EnsureAllowAllRemovedOnExit()
         {
@@ -191,48 +159,18 @@ namespace MinimalFirewall
 
         public void RemoveTemporaryAllowAllRules()
         {
-            // Inspect the actual Windows Firewall collection. The tracking file may be
-            // missing, corrupt, stale, or may not have been written after rule creation.
-            var firewallRuleNames =
-                FirewallRuleService.GetRuleNamesByPrefix(
-                    TemporaryAllowAllRulePrefix);
-
-            // Also include tracked names so stale manager entries and timers are
-            // cleaned even when their firewall rules are already gone.
-            var trackedRuleNames = _temporaryRuleManager
-                .GetRulesByPrefix(TemporaryAllowAllRulePrefix)
-                .Keys;
-
-            var names = firewallRuleNames
-                .Concat(trackedRuleNames)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            if (names.Count == 0)
+            lock (_allowAllLock)
             {
-                return;
+                var removed = FirewallRuleService.DeleteTemporaryRules([], includeUntrackedAllowAll: true);
+                if (removed.Count != 0)
+                    _dataService.InvalidateRuleCache();
+
+                var tracked = _temporaryRuleManager.GetRulesByPrefix(TemporaryFirewallRule.AllowAllPrefix);
+                _temporaryRuleManager.Remove(tracked.Keys.Where(TemporaryFirewallRule.IsAllowAllName));
+                if (removed.Count != 0)
+                    activityLogger.LogChange("Temporary Rule Removed",
+                        $"Removed {removed.Count} temporary allow-all outbound rule(s).");
             }
-
-            // Delete actual firewall rules first. Do not remove tracking information
-            // if deletion fails, because a later startup must be able to retry.
-            if (firewallRuleNames.Count != 0)
-            {
-                FirewallRuleService.DeleteRulesByName(firewallRuleNames);
-            }
-
-            foreach (var name in names)
-            {
-                _temporaryRuleManager.Remove(name);
-
-                if (_temporaryRuleTimers.TryRemove(name, out var timer))
-                {
-                    timer.Dispose();
-                }
-            }
-
-            activityLogger.LogChange(
-                "Temporary Rule Removed",
-                $"Removed {firewallRuleNames.Count} temporary allow-all outbound rule(s).");
         }
 
         public void CreateTemporaryAllowAllOutbound(TimeSpan duration)
@@ -251,78 +189,33 @@ namespace MinimalFirewall
             }
 
             string ruleName =
-                $"{TemporaryAllowAllRulePrefix}{Guid.NewGuid():N}";
-
-            bool firewallRuleCreated = false;
+                $"{TemporaryFirewallRule.AllowAllPrefix}{Guid.NewGuid():N}";
 
             try
             {
-                // Replace an existing allowance instead of stacking 
-                RemoveTemporaryAllowAllRules();
-
-                BuildAndCreateRule(
-                    ruleName,
-                    "Temporarily allows all outbound traffic.",
-                    MFWConstants.MainRuleGroup,
-                    Directions.Outgoing,
-                    Actions.Allow,
-                    ProtocolTypes.Any.Value,
-                    "",
-                    "",
-                    RuleType.Program);
-
-                firewallRuleCreated = true;
-
-                DateTime expiryUtc = DateTime.UtcNow.Add(duration);
-                _temporaryRuleManager.Add(ruleName, expiryUtc);
-
-                SetupRuleTimer(ruleName, duration);
-                EnsureAllowAllRemovedOnExit();
+                lock (_allowAllLock)
+                {
+                    RemoveTemporaryAllowAllRules();
+                    EnsureAllowAllRemovedOnExit();
+                    var rule = BuildRule(ruleName, "", MFWConstants.MainRuleGroup, Directions.Outgoing,
+                        Actions.Allow, ProtocolTypes.Any.Value, "", "", RuleType.Program);
+                    GrantTemporaryRules([rule], duration);
+                    _dataService.InvalidateRuleCache();
+                }
 
                 activityLogger.LogChange(
                     "Temporary Rule Created",
                     $"Allowed all outbound traffic for " +
                     $"{duration.TotalMinutes:0.##} minutes.");
             }
-            catch (Exception ex) when (
-                ex is COMException or
-                InvalidOperationException or
-                UnauthorizedAccessException or
-                IOException or
-                ArgumentOutOfRangeException)
+            catch (Exception ex)
             {
-                // Roll back every part of a partial creation
-                try
-                {
-                    if (firewallRuleCreated)
-                    {
-                        FirewallRuleService.DeleteRulesByName([ruleName]);
-                    }
-                }
-                catch (Exception rollbackEx) when (
-                    rollbackEx is COMException or
-                    InvalidOperationException or
-                    UnauthorizedAccessException)
-                {
-                    activityLogger.LogException(
-                        $"Rollback temporary allow-all rule '{ruleName}'",
-                        rollbackEx);
-                }
-
-                _temporaryRuleManager.Remove(ruleName);
-
-                if (_temporaryRuleTimers.TryRemove(ruleName, out var timer))
-                {
-                    timer.Dispose();
-                }
-
                 activityLogger.LogException(
                     "CreateTemporaryAllowAllOutbound",
                     ex);
 
                 SafeShowMessageBox(
                     "Failed to allow all outbound traffic.\n" +
-                    "Any partially created rule was scheduled for cleanup.\n" +
                     "Check debug_log.txt for details.",
                     "Allow All Outbound",
                     MessageBoxButtons.OK,
@@ -363,83 +256,6 @@ namespace MinimalFirewall
                    StringComparison.OrdinalIgnoreCase);
         }
 
-        private void FindAndQueueDeleteForGeneralBlockRule(string appPath)
-        {
-            string normalizedAppPath = PathResolver.NormalizePath(appPath);
-            var rulesToDelete = new List<string>();
-            var allRules = FirewallRuleService.GetAllRules();
-            try
-            {
-                foreach (var rule in allRules)
-                {
-                    if (rule == null)
-                    {
-                        continue;
-                    }
-
-                    // assign to local variables to avoid reading COM
-                    if (rule.Protocol != 256)
-                    {
-                        continue;
-                    }
-
-                    if (rule.Action != NET_FW_ACTION_.NET_FW_ACTION_BLOCK)
-                    {
-                        continue;
-                    }
-
-                    // Do this ONLY if the primitive types match.
-                    if (!IsMfwRule(rule))
-                    {
-                        continue;
-                    }
-
-                    if (rule.LocalPorts != "*")
-                    {
-                        continue;
-                    }
-
-                    if (rule.RemotePorts != "*")
-                    {
-                        continue;
-                    }
-
-                    string appName = rule.ApplicationName;
-                    if (string.Equals(PathResolver.NormalizePath(appName), normalizedAppPath, StringComparison.OrdinalIgnoreCase))
-                    {
-                        rulesToDelete.Add(rule.Name);
-                    }
-                }
-            }
-            finally
-            {
-                foreach (var rule in allRules)
-                {
-                    if (rule != null)
-                    {
-                        Marshal.ReleaseComObject(rule);
-                    }
-                }
-            }
-
-            if (rulesToDelete.Count != 0)
-            {
-                activityLogger.LogDebug($"Auto-deleting general block rule(s) for {appPath} to apply new Allow rule: {string.Join(", ", rulesToDelete)}");
-                try
-                {
-                    FirewallRuleService.DeleteRulesByName(rulesToDelete);
-                    foreach (var name in rulesToDelete)
-                    {
-                        activityLogger.LogChange("Rule Auto-Deleted", name);
-                    }
-                }
-                catch (COMException ex)
-                {
-                    activityLogger.LogException($"Auto-deleting rules for {appPath}", ex);
-                }
-            }
-        }
-
         public void ReplaceApplicationRules(
             string appPath,
             Directions directions,
@@ -468,68 +284,51 @@ namespace MinimalFirewall
 
         public void ApplyApplicationRuleChange(List<string> appPaths, string action, string? wildcardSourcePath = null, string? autoAllowedPublisher = null, string remoteAddresses = "*")
         {
-            if (appPaths == null) return;
-
-            var normalizedAppPaths = appPaths.Select(PathResolver.NormalizePath).Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            if (action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase))
+            if (appPaths == null || appPaths.Count == 0)
             {
-                foreach (var appPath in normalizedAppPaths)
-                {
-                    FindAndQueueDeleteForGeneralBlockRule(appPath);
-                }
+                throw new ArgumentException("An executable path is required.");
             }
+
+            var normalizedAppPaths = appPaths.Select(ValidateExecutablePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (normalizedAppPaths.Any(path => PathResolver.IsSystemApplication(path) && !BlocksSystem(path, action)))
+            {
+                throw new ArgumentException("Only Block rules can be created for System.");
+            }
+
+            var replacements = new List<FirewallRuleService.FirewallRuleSnapshot>();
+            string description = !string.IsNullOrEmpty(wildcardSourcePath)
+                ? $"{MFWConstants.WildcardDescriptionPrefix}{wildcardSourcePath}]"
+                : !string.IsNullOrEmpty(autoAllowedPublisher)
+                    ? $"{MFWConstants.AutoAllowPublisherPrefix}{autoAllowedPublisher}]"
+                    : "";
+            string grouping = string.IsNullOrEmpty(wildcardSourcePath) ? MFWConstants.MainRuleGroup : MFWConstants.WildcardRuleGroup;
 
             foreach (var appPath in normalizedAppPaths)
             {
-                bool blocksSystem = BlocksSystem(appPath, action);
-                if (!blocksSystem && !File.Exists(appPath) && !appPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) && !appPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase))
-                {
-                    activityLogger.LogDebug($"[Validation] Skipped creating rule for non-existent path: {appPath}");
-                    continue;
-                }
-
-                var rulesToRemove = new List<string>();
-                // Windows ships its own System rules, such as file sharing. Keep them: Block overrides them anyway.
-                if (string.IsNullOrEmpty(wildcardSourcePath) && !blocksSystem)
-                {
-                    if (action.Contains("Inbound") || action.Contains("(All)"))
-                    {
-                        rulesToRemove.AddRange(FirewallRuleService.GetRuleNamesByPathAndDirection(appPath, NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN));
-                    }
-                    if (action.Contains("Outbound") || action.Contains("(All)"))
-                    {
-                        rulesToRemove.AddRange(FirewallRuleService.GetRuleNamesByPathAndDirection(appPath, NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT));
-                    }
-                }
-
-                if (rulesToRemove.Count != 0)
-                {
-                    FirewallRuleService.DeleteRulesByName(rulesToRemove);
-                }
-
                 string appName = Path.GetFileNameWithoutExtension(appPath);
-                void createRule(string baseName, Directions dir, Actions act)
-                {
-                    string description;
-                    if (!string.IsNullOrEmpty(wildcardSourcePath))
-                    {
-                        description = $"{MFWConstants.WildcardDescriptionPrefix}{wildcardSourcePath}]";
-                    }
-                    else if (!string.IsNullOrEmpty(autoAllowedPublisher))
-                    {
-                        description = $"{MFWConstants.AutoAllowPublisherPrefix}{autoAllowedPublisher}]";
-                    }
-                    else
-                    {
-                        description = "";
-                    }
-                    CreateApplicationRule(baseName, appPath, dir, act, ProtocolTypes.Any.Value, description, remoteAddresses);
-                }
+                ApplyRuleAction(appName, action, (name, dir, act) => replacements.Add(PrepareRule(
+                    BuildRule(name, description, grouping, dir, act, ProtocolTypes.Any.Value, appPath, "", RuleType.Program, remoteAddresses))));
+            }
 
-                ApplyRuleAction(appName, action, createRule);
-
+            FirewallRuleService.ApplyDecisionRules(replacements, replace: string.IsNullOrEmpty(description));
+            foreach (var appPath in normalizedAppPaths)
+            {
                 activityLogger.LogChange("Rule Changed", action + " for " + appPath);
             }
+        }
+
+        private static string ValidateExecutablePath(string path)
+        {
+            string normalized = PathResolver.NormalizePath(path);
+            if (!PathResolver.IsSystemApplication(normalized) &&
+                (!Path.IsPathFullyQualified(normalized) ||
+                 (!File.Exists(normalized) &&
+                  !normalized.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) &&
+                  !normalized.Contains("SystemApps", StringComparison.OrdinalIgnoreCase))))
+            {
+                throw new FileNotFoundException($"The executable was not found: {normalized}", normalized);
+            }
+            return normalized;
         }
 
         private static void ProcessTcpAndUdpRules(Directions parsedDirection, Action<Directions, int, string> ruleCreationAction)
@@ -549,38 +348,43 @@ namespace MinimalFirewall
         }
 
         public void ApplyServiceRuleChange(string serviceName, string action, string? appPath = null, string remoteAddresses = "*")
+            => ApplyServiceRuleChanges([serviceName], action, appPath, remoteAddresses);
+
+        private void ApplyServiceRuleChanges(string[] serviceNames, string action, string? appPath, string remoteAddresses)
         {
-            if (string.IsNullOrEmpty(serviceName))
+            if (serviceNames.Length == 0 || serviceNames.Any(name => string.IsNullOrWhiteSpace(name) || name == "*"))
             {
-                return;
+                throw new ArgumentException("A service name is required.");
             }
 
             if (!ParseActionString(action, out Actions parsedAction, out Directions parsedDirection))
             {
-                return;
+                throw new ArgumentException($"Invalid firewall action: {action}");
             }
 
-            var rulesToRemove = new List<string>();
-            if (parsedDirection.HasFlag(Directions.Incoming))
+            string application = string.IsNullOrWhiteSpace(appPath) ? "" : ValidateExecutablePath(appPath);
+            var replacements = new List<FirewallRuleService.FirewallRuleSnapshot>();
+            foreach (string serviceName in serviceNames)
             {
-                rulesToRemove.AddRange(FirewallRuleService.DeleteConflictingServiceRules(serviceName, (NET_FW_ACTION_)parsedAction, NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_IN));
-            }
-            if (parsedDirection.HasFlag(Directions.Outgoing))
-            {
-                rulesToRemove.AddRange(FirewallRuleService.DeleteConflictingServiceRules(serviceName, (NET_FW_ACTION_)parsedAction, NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT));
+                ProcessTcpAndUdpRules(parsedDirection, (dir, proto, suffix) =>
+                {
+                    string dirStr = dir == Directions.Incoming ? "In" : "Out";
+                    replacements.Add(PrepareRule(BuildRule($"{serviceName} - {dirStr}{suffix}", "", MFWConstants.MainRuleGroup,
+                        dir, parsedAction, proto, application, serviceName, RuleType.Service, remoteAddresses)));
+                });
             }
 
-            ProcessTcpAndUdpRules(parsedDirection, (dir, proto, suffix) =>
-            {
-                string dirStr = dir == Directions.Incoming ? "In" : "Out";
-                CreateServiceRule($"{serviceName} - {dirStr}{suffix}", serviceName, dir, parsedAction, proto, appPath, remoteAddresses);
-            });
-
-            activityLogger.LogChange("Service Rule Changed", action + " for " + serviceName);
+            FirewallRuleService.ApplyDecisionRules(replacements);
+            activityLogger.LogChange("Service Rule Changed", action + " for " + string.Join(", ", serviceNames));
         }
 
         public void ApplyUwpRuleChange(List<UwpApp> uwpApps, string action)
         {
+            if (!ParseActionString(action, out _, out _))
+            {
+                return;
+            }
+
             var validApps = new List<UwpApp>();
             var cachedUwpApps = _dataService.LoadUwpAppsFromCache();
             var cachedPfnSet = new HashSet<string>(cachedUwpApps.Select(a => a.PackageFamilyName), StringComparer.OrdinalIgnoreCase);
@@ -602,18 +406,66 @@ namespace MinimalFirewall
                 return;
             }
 
-            var packageFamilyNames = validApps.Select(app => app.PackageFamilyName).ToList();
-            var rulesToRemove = FirewallRuleService.DeleteUwpRules(packageFamilyNames);
+            var replacements = new List<FirewallRuleService.FirewallRuleSnapshot>();
             foreach (var app in validApps)
             {
-                void createRule(string name, Directions dir, Actions act) => CreateUwpRule(name, app.PackageFamilyName, dir, act, ProtocolTypes.Any.Value);
-                ApplyRuleAction(app.Name, action, createRule);
-                activityLogger.LogChange("UWP Rule Changed", action + " for " + app.Name);
+                ApplyRuleAction(app.Name, action, (name, dir, act) => replacements.Add(PrepareRule(
+                    BuildRule(name, MFWConstants.UwpDescriptionPrefix + app.PackageFamilyName, MFWConstants.MainRuleGroup,
+                        dir, act, ProtocolTypes.Any.Value, "", "", RuleType.UWP))));
             }
 
-            if (rulesToRemove.Count != 0)
+            FirewallRuleService.ApplyDecisionRules(replacements);
+            foreach (var app in validApps)
             {
-                FirewallRuleService.DeleteRulesByName(rulesToRemove);
+                activityLogger.LogChange("UWP Rule Changed", action + " for " + app.Name);
+            }
+        }
+
+        internal bool RepairLegacyUwpRulesOnStartup()
+        {
+            try
+            {
+                var failures = FirewallRuleService.GetAllRulesMapped(rule =>
+                {
+                    if (!string.Equals(rule.Grouping, MFWConstants.MainRuleGroup, StringComparison.OrdinalIgnoreCase) ||
+                        rule.Name?.StartsWith("MFW - ", StringComparison.OrdinalIgnoreCase) != true ||
+                        !FirewallPackageScope.IsTagged(rule.Description))
+                    {
+                        return false;
+                    }
+
+                    try
+                    {
+                        if (string.IsNullOrWhiteSpace(FirewallPackageScope.Read(rule)))
+                        {
+                            FirewallPackageScope.Apply(rule, string.Empty, rule.Description, requirePackage: true);
+                        }
+                        return false;
+                    }
+                    catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException)
+                    {
+                        activityLogger.LogException($"Repair package scope for '{rule.Name}'", ex);
+                        try
+                        {
+                            if (rule.Enabled)
+                            {
+                                rule.Enabled = false;
+                            }
+                        }
+                        catch (COMException disableError)
+                        {
+                            activityLogger.LogException($"Disable unscoped UWP rule '{rule.Name}'", disableError);
+                        }
+                        return true;
+                    }
+                });
+                _dataService.InvalidateRuleCache();
+                return !failures.Contains(true);
+            }
+            catch (Exception ex) when (ex is COMException or InvalidOperationException)
+            {
+                activityLogger.LogException("Repair legacy UWP firewall rules", ex);
+                return false;
             }
         }
 
@@ -739,6 +591,14 @@ namespace MinimalFirewall
         private void ManageSystemRule(string ruleName, string description, string applicationName, string serviceName, int protocol, string remotePorts, string localPorts, bool enable,
             NET_FW_RULE_DIRECTION_ direction = NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT, NET_FW_ACTION_ action = NET_FW_ACTION_.NET_FW_ACTION_ALLOW)
         {
+            const string serviceHostName = "svchost.exe";
+            bool isServiceHostRule = applicationName == serviceHostName;
+            if (isServiceHostRule)
+            {
+                // Windows Firewall application filters require a full executable path.
+                applicationName = Path.Combine(Environment.SystemDirectory, serviceHostName);
+            }
+
             INetFwRule2? rule = null;
             try
             {
@@ -782,10 +642,25 @@ namespace MinimalFirewall
                         FirewallRuleService.CreateRule(newRule);
                         activityLogger.LogDebug($"Created system rule: {ruleName}");
                     }
-                    else if (!rule.Enabled)
+                    else
                     {
-                        rule.Enabled = true;
-                        activityLogger.LogDebug($"Enabled system rule: {ruleName}");
+                        // Repair older app-managed rules in place, preserving all other conditions.
+                        if (isServiceHostRule &&
+                            string.Equals(rule.ApplicationName, serviceHostName, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(rule.Grouping, MFWConstants.MainRuleGroup, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(rule.serviceName, serviceName, StringComparison.OrdinalIgnoreCase) &&
+                            rule.Action == action && rule.Direction == direction && rule.Protocol == protocol)
+                        {
+                            rule.ApplicationName = applicationName;
+                            _dataService.InvalidateRuleCache();
+                            activityLogger.LogDebug($"Corrected the service host path for system rule: {ruleName}");
+                        }
+
+                        if (!rule.Enabled)
+                        {
+                            rule.Enabled = true;
+                            activityLogger.LogDebug($"Enabled system rule: {ruleName}");
+                        }
                     }
                 }
                 else
@@ -984,42 +859,66 @@ namespace MinimalFirewall
 
         public bool ToggleLockdown()
         {
-            bool wasLocked =
-                FirewallRuleService.GetDefaultOutboundAction() ==
-                NET_FW_ACTION_.NET_FW_ACTION_BLOCK;
+            FirewallRuleService.FirewallProfileState[] previousProfiles;
+            bool wasLocked;
+            try
+            {
+                previousProfiles = FirewallRuleService.ReadFirewallProfiles();
+                wasLocked = FirewallRuleService.AreProfilesLockedDown(previousProfiles);
+            }
+            catch (Exception ex) when (FirewallRuleService.IsFirewallProfileAccessError(ex))
+            {
+                activityLogger.LogException("Read firewall profiles before toggling Lockdown", ex);
+                SafeShowMessageBox(
+                    "Could not read the current firewall profiles. No changes were made.",
+                    "Lockdown Error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return false;
+            }
 
             bool lockDown = !wasLocked;
-            var requestedAction = lockDown
-                ? NET_FW_ACTION_.NET_FW_ACTION_BLOCK
-                : NET_FW_ACTION_.NET_FW_ACTION_ALLOW;
-
-            var previousAction = wasLocked
-                ? NET_FW_ACTION_.NET_FW_ACTION_BLOCK
-                : NET_FW_ACTION_.NET_FW_ACTION_ALLOW;
+            var requestedProfiles = previousProfiles.Select(profile => profile with
+            {
+                Enabled = lockDown || profile.Enabled,
+                OutboundAction = lockDown
+                    ? NET_FW_ACTION_.NET_FW_ACTION_BLOCK
+                    : NET_FW_ACTION_.NET_FW_ACTION_ALLOW
+            }).ToArray();
 
             activityLogger.LogDebug(
                 $"Toggling Lockdown. Current state: " +
                 $"{(wasLocked ? "Locked" : "Unlocked")}. New state: " +
                 $"{(lockDown ? "Locked" : "Unlocked")}.");
 
-            LockdownGuard.Expect(lockDown);
+            LockdownGuard.Expect(false);
 
-            void RestorePreviousState()
+            string RestorePreviousState(bool restoreProfiles)
             {
-                LockdownGuard.Expect(wasLocked);
-
-                try
+                string profileStatus = "The previous firewall profile settings were restored.";
+                if (restoreProfiles)
                 {
-                    FirewallRuleService.SetDefaultOutboundAction(previousAction);
+                    try
+                    {
+                        FirewallRuleService.ApplyFirewallProfiles(previousProfiles);
+                        var unrestored = FirewallRuleService.GetProfilesNotMatching(
+                            previousProfiles, checkGroupPolicy: false);
+                        if (unrestored.Count > 0)
+                        {
+                            profileStatus = "Could not restore the previous firewall profile settings for: " +
+                                $"{string.Join(", ", unrestored)}.";
+                            activityLogger.LogDebug(profileStatus);
+                        }
+                    }
+                    catch (Exception ex) when (FirewallRuleService.IsFirewallProfileAccessError(ex))
+                    {
+                        activityLogger.LogException("Restore previous firewall profiles", ex);
+                        profileStatus = "Could not verify that the previous firewall profile settings were restored.";
+                    }
                 }
-                catch (Exception ex) when (
-                    ex is COMException or
-                    InvalidOperationException or
-                    UnauthorizedAccessException)
+                else
                 {
-                    activityLogger.LogException(
-                        "Restore previous outbound policy",
-                        ex);
+                    profileStatus = "The firewall profile settings were not changed.";
                 }
 
                 try
@@ -1036,6 +935,8 @@ namespace MinimalFirewall
                 ManageCryptoServiceRule(wasLocked);
                 ManageDhcpClientRule(wasLocked);
                 ManageWslRules(wasLocked);
+                LockdownGuard.Expect(wasLocked);
+                return profileStatus;
             }
 
             try
@@ -1054,7 +955,7 @@ namespace MinimalFirewall
             if (lockDown &&
                 !AdminTaskService.IsWfpConnectionAuditPolicyEnabled())
             {
-                RestorePreviousState();
+                string restoreStatus = RestorePreviousState(restoreProfiles: false);
 
                 SafeShowMessageBox(
                     "Failed to verify that Windows Security Auditing was enabled.\n\n" +
@@ -1063,36 +964,33 @@ namespace MinimalFirewall
                     "Potential Causes:\n" +
                     "1. A local or domain Group Policy is preventing this change.\n" +
                     "2. Other security software is blocking this action.\n\n" +
-                    "The previous firewall state was restored.",
+                    restoreStatus,
                     "Lockdown Mode Failed",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
 
                 activityLogger.LogDebug(
                     "Lockdown Mode failed because the audit policy could not " +
-                    "be verified. The previous state was restored.");
+                    "be verified.");
 
                 return false;
             }
 
+            List<string> mismatched;
             try
             {
-                FirewallRuleService.SetDefaultOutboundAction(requestedAction);
+                FirewallRuleService.ApplyFirewallProfiles(requestedProfiles);
+                mismatched = FirewallRuleService.GetProfilesNotMatching(
+                    requestedProfiles, checkGroupPolicy: true);
             }
-            catch (Exception ex) when (
-                ex is COMException or
-                InvalidOperationException or
-                UnauthorizedAccessException)
+            catch (Exception ex) when (FirewallRuleService.IsFirewallProfileAccessError(ex))
             {
-                activityLogger.LogException(
-                    "SetDefaultOutboundAction",
-                    ex);
-
-                RestorePreviousState();
+                activityLogger.LogException("Apply or verify Lockdown firewall profiles", ex);
+                string restoreStatus = RestorePreviousState(restoreProfiles: true);
 
                 SafeShowMessageBox(
-                    "Failed to change the default outbound policy.\n" +
-                    "The previous firewall state was restored.\n\n" +
+                    "Failed to apply or verify the firewall profile settings.\n" +
+                    $"{restoreStatus}\n\n" +
                     "Check debug_log.txt for details.",
                     "Lockdown Error",
                     MessageBoxButtons.OK,
@@ -1101,26 +999,23 @@ namespace MinimalFirewall
                 return false;
             }
 
-            var mismatched =
-                FirewallRuleService.GetProfilesNotMatchingOutbound(
-                    requestedAction);
-
             if (mismatched.Count > 0)
             {
                 string profiles = string.Join(", ", mismatched);
 
                 activityLogger.LogDebug(
-                    $"Lockdown verification failed. Profiles not set to " +
-                    $"{(lockDown ? "Block" : "Allow")}: {profiles}");
+                    $"Lockdown profile verification failed: {profiles}");
 
-                RestorePreviousState();
+                string restoreStatus = RestorePreviousState(restoreProfiles: true);
 
                 SafeShowMessageBox(
-                    "The default outbound policy was not applied to these " +
+                    (lockDown
+                        ? "Could not verify that Windows Firewall is enabled and blocks outbound traffic by default on these "
+                        : "Could not verify the firewall settings on these ") +
                     $"profiles: {profiles}.\n\n" +
                     "A Group Policy, insufficient permissions, or other " +
                     "security software may be overriding it.\n\n" +
-                    "The previous firewall state was restored.",
+                    restoreStatus,
                     "Lockdown Mode Warning",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Warning);
@@ -1128,6 +1023,7 @@ namespace MinimalFirewall
                 return false;
             }
 
+            LockdownGuard.Expect(lockDown);
             if (lockDown)
             {
                 eventListenerService.Start();
@@ -1260,16 +1156,10 @@ namespace MinimalFirewall
             try
             {
                 string encodedCommand = Convert.ToBase64String(
-                    System.Text.Encoding.Unicode.GetBytes(script));
-
-                string powerShellPath = Path.Combine(
-                    Environment.SystemDirectory,
-                    "WindowsPowerShell",
-                    "v1.0",
-                    "powershell.exe");
+                    Encoding.Unicode.GetBytes(ProcessHelper.UseBuiltInPowerShellModules + Environment.NewLine + script));
 
                 ProcessHelper.RunHiddenCommand(
-                    powerShellPath,
+                    ProcessHelper.WindowsPowerShellPath,
                     $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encodedCommand}",
                     out string output,
                     out string error);
@@ -1309,9 +1199,11 @@ namespace MinimalFirewall
                 try
                 {
                     // Bypass executable validation and general rule replacement for this one pair.
-                    SystemIcmpv6Rule.Apply(pending, decision, duration,
-                        rule => CreateSingleAdvancedRule(rule, rule.InterfaceTypes, rule.IcmpTypesAndCodes, requireExactRule: true),
-                        _temporaryRuleManager, SetupRuleTimer, name => FirewallRuleService.DeleteRulesByName([name]));
+                    var rule = SystemIcmpv6Rule.Create(pending, decision);
+                    if (decision == "TemporaryAllow")
+                        GrantTemporaryRules([rule], duration);
+                    else
+                        CreateSingleAdvancedRule(rule, rule.InterfaceTypes, rule.IcmpTypesAndCodes, requireExactRule: true);
                     _dataService.InvalidateRuleCache();
                 }
                 catch (Exception ex)
@@ -1331,16 +1223,6 @@ namespace MinimalFirewall
             var longSnoozeDuration = TimeSpan.FromMinutes(2);
             // Never widen a local-network-only decision by trusting the publisher.
             trustPublisher &= decision != "AllowLocalNetwork";
-            if (trustPublisher && SignatureValidationService.IsSignatureTrusted(pending.AppPath, out var publisherName) && !string.IsNullOrEmpty(publisherName))
-            {
-                _whitelistService.Add(publisherName);
-                activityLogger.LogChange("Publisher Whitelisted", $"Publisher '{publisherName}' was added to the whitelist.");
-            }
-            else if (trustPublisher)
-            {
-                activityLogger.LogDebug($"[Warning] Attempted to trust publisher for '{pending.AppPath}', but no publisher information could be extracted.");
-            }
-
             if (decision != "Ignore")
             {
                 eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
@@ -1357,10 +1239,7 @@ namespace MinimalFirewall
                     if (!string.IsNullOrEmpty(pending.ServiceName))
                     {
                         var serviceNames = pending.ServiceName.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries);
-                        foreach (var serviceName in serviceNames)
-                        {
-                            ApplyServiceRuleChange(serviceName, action, pending.AppPath, remoteAddresses);
-                        }
+                        ApplyServiceRuleChanges(serviceNames, action, pending.AppPath, remoteAddresses);
                     }
                     else if (!string.IsNullOrEmpty(pending.AppPath))
                     {
@@ -1378,6 +1257,16 @@ namespace MinimalFirewall
                     eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                     activityLogger.LogDebug($"Ignored Connection for {ignoreDuration}: {pending.Direction} for {pending.AppPath}");
                     break;
+            }
+
+            if (trustPublisher && SignatureValidationService.IsSignatureTrusted(pending.AppPath, out var publisherName) && !string.IsNullOrEmpty(publisherName))
+            {
+                _whitelistService.Add(publisherName);
+                activityLogger.LogChange("Publisher Whitelisted", $"Publisher '{publisherName}' was added to the whitelist.");
+            }
+            else if (trustPublisher)
+            {
+                activityLogger.LogDebug($"[Warning] Attempted to trust publisher for '{pending.AppPath}', but no publisher information could be extracted.");
             }
         }
 
@@ -1397,7 +1286,7 @@ namespace MinimalFirewall
                                string.Equals(grouping, "Minimal Firewall", StringComparison.OrdinalIgnoreCase) ||
                                string.Equals(grouping, "Minimal Firewall (Wildcard)", StringComparison.OrdinalIgnoreCase)))
                         {
-                            if (!rule.Enabled)
+                            if (!rule.Enabled && !FirewallPackageScope.IsUnscopedUwpRule(rule))
                             {
                                 rule.Enabled = true;
                             }
@@ -1418,88 +1307,10 @@ namespace MinimalFirewall
             }
         }
 
-        private void SetupRuleTimer(string ruleName, TimeSpan duration)
-        {
-            if (string.IsNullOrWhiteSpace(ruleName))
-            {
-                throw new ArgumentException(
-                    "A temporary firewall rule name is required.",
-                    nameof(ruleName));
-            }
-
-            if (duration < TimeSpan.Zero)
-            {
-                duration = TimeSpan.Zero;
-            }
-
-            System.Threading.Timer? newTimer = null;
-
-            newTimer = new System.Threading.Timer(
-                _ =>
-                {
-                    bool ruleRemoved = false;
-
-                    try
-                    {
-                        FirewallRuleService.DeleteRulesByName([ruleName]);
-                        ruleRemoved = true;
-
-                        _temporaryRuleManager.Remove(ruleName);
-                        _dataService.InvalidateRuleCache();
-
-                        activityLogger.LogDebug(
-                            $"Temporary rule {ruleName} expired and was removed.");
-                    }
-                    catch (Exception ex) when (
-                        ex is COMException or
-                        InvalidOperationException or
-                        UnauthorizedAccessException)
-                    {
-                        // Keep the manager entry when firewall deletion fails to retry
-                        activityLogger.LogException(
-                            $"Deleting temporary rule {ruleName}",
-                            ex);
-                    }
-                    finally
-                    {
-                        if (newTimer != null)
-                        {
-                            _temporaryRuleTimers.TryRemove(new KeyValuePair<string, System.Threading.Timer>(ruleName, newTimer));
-                            newTimer.Dispose();
-                        }
-
-                        if (!ruleRemoved)
-                        {
-                            activityLogger.LogDebug(
-                                $"Temporary rule '{ruleName}' remains tracked " +
-                                "because its firewall deletion was not confirmed.");
-                        }
-                    }
-                },
-                null,
-                Timeout.InfiniteTimeSpan,
-                Timeout.InfiniteTimeSpan);
-
-            try
-            {
-                _temporaryRuleTimers.AddOrUpdate(
-                    ruleName,
-                    newTimer,
-                    (_, previousTimer) =>
-                    {
-                        previousTimer.Dispose();
-                        return newTimer;
-                    });
-                if (!newTimer.Change(duration, Timeout.InfiniteTimeSpan))
-                    throw new InvalidOperationException($"Could not start timer for temporary firewall rule '{ruleName}'.");
-            }
-            catch
-            {
-                _temporaryRuleTimers.TryRemove(new KeyValuePair<string, System.Threading.Timer>(ruleName, newTimer));
-                newTimer.Dispose();
-                throw;
-            }
-        }
+        private void GrantTemporaryRules(IReadOnlyList<AdvancedRuleViewModel> rules, TimeSpan duration) =>
+            _temporaryRuleManager.Grant(rules, duration, TemporaryRuleExpiryTask.ArmAndWrite,
+                rule => CreateSingleAdvancedRule(rule, rule.InterfaceTypes, rule.IcmpTypesAndCodes, requireExactRule: true),
+                names => FirewallRuleService.DeleteTemporaryRules(names));
 
         private void CreateTemporaryAllowRule(string appPath, string serviceName, string direction, TimeSpan duration)
         {
@@ -1510,30 +1321,26 @@ namespace MinimalFirewall
 
             string baseName = !string.IsNullOrEmpty(serviceName) ? serviceName.Split(',')[0].Trim() : Path.GetFileNameWithoutExtension(appPath);
             string guid = Guid.NewGuid().ToString();
-            string description = "Temporarily allowed by Minimal Firewall.";
-            DateTime expiry = DateTime.UtcNow.Add(duration);
+            var rules = new List<AdvancedRuleViewModel>();
 
             if (!string.IsNullOrEmpty(serviceName))
             {
                 ProcessTcpAndUdpRules(parsedDirection, (dir, proto, suffix) =>
                 {
                     string dirStr = dir == Directions.Incoming ? "In" : "Out";
-                    // Added "MFW - " prefix so the timer and rule manager track the exact firewall rule name
-                    string ruleName = $"MFW - Temp Allow - {baseName} - {dirStr} - {guid}{suffix}";
-                    CreateServiceRule(ruleName, serviceName, dir, parsedAction, proto, appPath);
-                    _temporaryRuleManager.Add(ruleName, expiry);
-                    SetupRuleTimer(ruleName, duration);
+                    string ruleName = $"{TemporaryFirewallRule.Prefix}{baseName} - {dirStr} - {guid}{suffix}";
+                    rules.Add(BuildRule(ruleName, "", MFWConstants.MainRuleGroup,
+                        dir, parsedAction, proto, appPath, serviceName, RuleType.Service));
                 });
+                GrantTemporaryRules(rules, duration);
                 activityLogger.LogChange("Temporary Rule Created", $"Allowed {baseName} (service) for {duration.TotalMinutes} minutes.");
             }
             else
             {
-                // Added "MFW - " prefix 
-                string ruleName = $"MFW - Temp Allow - {baseName} - {direction} - {guid}";
-                CreateApplicationRule(ruleName, appPath, parsedDirection, parsedAction, ProtocolTypes.Any.Value, description);
-
-                _temporaryRuleManager.Add(ruleName, expiry);
-                SetupRuleTimer(ruleName, duration);
+                string ruleName = $"{TemporaryFirewallRule.Prefix}{baseName} - {direction} - {guid}";
+                rules.Add(BuildRule(ruleName, "", MFWConstants.MainRuleGroup, parsedDirection, parsedAction,
+                    ProtocolTypes.Any.Value, appPath, "", RuleType.Program));
+                GrantTemporaryRules(rules, duration);
                 activityLogger.LogChange("Temporary Rule Created", $"Allowed {baseName} ({appPath}) for {duration.TotalMinutes} minutes.");
             }
         }
@@ -1627,7 +1434,8 @@ namespace MinimalFirewall
                 {
                     try
                     {
-                        if (rule.Enabled != isEnabled)
+                        if (rule.Enabled != isEnabled &&
+                            (!isEnabled || !FirewallPackageScope.IsUnscopedUwpRule(rule)))
                         {
                             rule.Enabled = isEnabled;
                         }
@@ -1686,6 +1494,9 @@ namespace MinimalFirewall
                     ArgumentNullException.ThrowIfNull(originalRule);
                     ArgumentNullException.ThrowIfNull(updatedRule);
 
+                    if (TemporaryFirewallRule.HasExpiryMarker(originalRule.Description))
+                        updatedRule.Description = originalRule.Description;
+
                     if (!FirewallRuleService.TryEditExactRule(
                             originalRule,
                             updatedRule,
@@ -1708,7 +1519,8 @@ namespace MinimalFirewall
                             : $"{originalRule.Name} -> {updatedRule.Name}");
                 }
 
-        public void CreateAdvancedRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes)
+        public void CreateAdvancedRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes,
+            bool requireExactRule = false)
         {
             if (vm == null)
             {
@@ -1723,124 +1535,83 @@ namespace MinimalFirewall
 
             if (!string.IsNullOrWhiteSpace(vm.ApplicationName))
             {
-                vm.ApplicationName = PathResolver.NormalizePath(vm.ApplicationName);
-                if (!File.Exists(vm.ApplicationName) && !vm.ApplicationName.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) && !vm.ApplicationName.Contains("SystemApps", StringComparison.OrdinalIgnoreCase))
-                {
-                    activityLogger.LogDebug($"[Validation] Aborted creating advanced rule due to non-existent path: {vm.ApplicationName}");
-                    return;
-                }
+                vm.ApplicationName = ValidateExecutablePath(vm.ApplicationName);
             }
 
-            if (vm.Status == "Allow" && !string.IsNullOrWhiteSpace(vm.ApplicationName))
+            if (requireExactRule)
             {
-                FindAndQueueDeleteForGeneralBlockRule(vm.ApplicationName);
+                // An exact scoped rule is added alongside existing policy, including block rules.
+                CreateSingleAdvancedRule(vm, interfaceTypes, icmpTypesAndCodes, requireExactRule: true);
+                return;
             }
 
-            // API: rule must have exactly one direction, must create two rules if user selects "both" 
-            var directionsToCreate = new List<Directions>();
-            if (vm.Direction.HasFlag(Directions.Incoming))
+            vm.InterfaceTypes = interfaceTypes;
+            vm.IcmpTypesAndCodes = icmpTypesAndCodes;
+            FirewallRuleService.AddRuleBatch(PrepareRuleDirections(vm).ToList());
+            activityLogger.LogChange("Advanced Rule Created", vm.Name);
+        }
+
+        private IEnumerable<FirewallRuleService.FirewallRuleSnapshot> PrepareRuleDirections(AdvancedRuleViewModel vm)
+        {
+            const Directions both = Directions.Incoming | Directions.Outgoing;
+            if (string.IsNullOrWhiteSpace(vm.Name) || vm.Status is not ("Allow" or "Block") ||
+                vm.Direction == 0 || (vm.Direction & ~both) != 0 || vm.Protocol is < 0 or > 256)
             {
-                directionsToCreate.Add(Directions.Incoming);
+                throw new ArgumentException($"Invalid rule name, action, direction, or protocol for '{vm.Name}'.");
+            }
+            if ((vm.Protocol is not (6 or 17) && (!IsAny(vm.LocalPorts) || !IsAny(vm.RemotePorts))) ||
+                (vm.Protocol is not (1 or 58) && !IsAny(vm.IcmpTypesAndCodes)))
+            {
+                throw new ArgumentException($"The port or ICMP filters do not match the protocol for '{vm.Name}'.");
             }
 
-            if (vm.Direction.HasFlag(Directions.Outgoing))
+            var rule = PrepareRule(vm, vm.Direction == both ? Directions.Incoming : vm.Direction);
+            if (vm.Direction != both)
             {
-                directionsToCreate.Add(Directions.Outgoing);
+                yield return rule;
+                yield break;
             }
 
-            List<int> protocolsToCreate = [vm.Protocol];
-
-            var errors = new List<string>();
-            int successCount = 0;
-
-            // Execute Batch
-            foreach (var direction in directionsToCreate)
+            yield return rule with { Name = $"{rule.Name} - {Directions.Incoming}" };
+            yield return rule with
             {
-                foreach (var protocol in protocolsToCreate)
-                {
-                    var ruleVm = new AdvancedRuleViewModel
-                    {
-                        Name = vm.Name,
-                        Status = vm.Status,
-                        IsEnabled = vm.IsEnabled,
-                        Description = vm.Description,
-                        Grouping = vm.Grouping,
-                        ApplicationName = vm.ApplicationName,
-                        ServiceName = vm.ServiceName,
-                        LocalPorts = vm.LocalPorts,
-                        RemotePorts = vm.RemotePorts,
-                        LocalAddresses = vm.LocalAddresses,
-                        RemoteAddresses = vm.RemoteAddresses,
-                        Profiles = vm.Profiles,
-                        Type = vm.Type,
-                        Direction = direction,
-                        Protocol = protocol,
-                        InterfaceTypes = vm.InterfaceTypes,
-                        IcmpTypesAndCodes = vm.IcmpTypesAndCodes
-                    };
+                Name = $"{rule.Name} - {Directions.Outgoing}",
+                Direction = NET_FW_RULE_DIRECTION_.NET_FW_RULE_DIR_OUT
+            };
+        }
 
-                    string nameSuffix = "";
-
-                    if (directionsToCreate.Count > 1)
-                    {
-                        nameSuffix += $" - {direction}";
-                    }
-
-                    if (protocolsToCreate.Count > 1)
-                    {
-                        nameSuffix += (protocol == ProtocolTypes.TCP.Value) ? " - TCP" : " - UDP";
-                    }
-
-                    if (!ruleVm.Name.EndsWith(nameSuffix))
-                    {
-                        ruleVm.Name += nameSuffix;
-                    }
-
-                    try
-                    {
-                        CreateSingleAdvancedRule(ruleVm, interfaceTypes, icmpTypesAndCodes);
-                        successCount++;
-                    }
-                    catch (Exception ex)
-                    {
-                        errors.Add($"Rule '{ruleVm.Name}': {ex.Message}");
-                    }
-                }
+        private FirewallRuleService.FirewallRuleSnapshot PrepareRule(AdvancedRuleViewModel vm, Directions? direction = null)
+        {
+            var rule = BuildAdvancedComRule(vm, vm.InterfaceTypes, vm.IcmpTypesAndCodes, direction ?? vm.Direction);
+            try
+            {
+                return FirewallRuleService.CreateRuleSnapshot(rule);
             }
-
-            if (errors.Count > 0)
+            finally
             {
-                string msg = $"Created {successCount} rules successfully.\n\nFailed to create {errors.Count} rules:\n" + string.Join("\n", errors.Take(5));
-                if (errors.Count > 5)
-                {
-                    msg += $"\n...and {errors.Count - 5} more.";
-                }
-
-                SafeShowMessageBox(msg, "Batch Creation Errors", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Marshal.ReleaseComObject(rule);
             }
         }
 
         private void CreateSingleAdvancedRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes,
             bool requireExactRule = false)
         {
-            requireExactRule |= vm.Type == RuleType.Wildcard;
-            activityLogger.LogDebug($"[Rule Debug] Starting creation for rule: {vm.Name}");
+            requireExactRule |= vm.Type is RuleType.UWP or RuleType.Wildcard || FirewallPackageScope.IsTagged(vm.Description) ||
+                !string.IsNullOrWhiteSpace(vm.LocalAppPackageId);
+            var rule = BuildAdvancedComRule(vm, interfaceTypes, icmpTypesAndCodes, vm.Direction);
+            FirewallRuleService.CreateRule(rule, requireExactRule);
+            activityLogger.LogChange("Advanced Rule Created", vm.Name);
+        }
 
+        private static INetFwRule2 BuildAdvancedComRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes,
+            Directions direction)
+        {
             if (FwRuleType == null)
             {
-                const string error = "Could not load HNetCfg.FWRule type. Firewall API unavailable.";
-                if (requireExactRule)
-                {
-                    throw new InvalidOperationException(error);
-                }
-
-                activityLogger.LogDebug($"[FATAL] {error}");
-                return;
+                throw new InvalidOperationException("Could not load HNetCfg.FWRule type. Firewall API unavailable.");
             }
 
             var firewallRule = (INetFwRule2)Activator.CreateInstance(FwRuleType)!;
-            bool ownershipTransferred = false;
-            string stage = "setting rule properties";
 
             try
             {
@@ -1853,7 +1624,7 @@ namespace MinimalFirewall
 
                 var action = vm.Status == "Allow" ? NET_FW_ACTION_.NET_FW_ACTION_ALLOW : NET_FW_ACTION_.NET_FW_ACTION_BLOCK;
                 firewallRule.Action = action;
-                firewallRule.Direction = (NET_FW_RULE_DIRECTION_)vm.Direction;
+                firewallRule.Direction = (NET_FW_RULE_DIRECTION_)direction;
 
                 if (!string.IsNullOrWhiteSpace(vm.ServiceName))
                 {
@@ -1884,59 +1655,37 @@ namespace MinimalFirewall
                     firewallRule.IcmpTypesAndCodes = !string.IsNullOrWhiteSpace(icmpTypesAndCodes) ? icmpTypesAndCodes : "*";
                 }
 
-                NET_FW_PROFILE_TYPE2_ profiles = 0;
-                if (vm.Profiles.Contains("Domain"))
-                {
-                    profiles |= NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_DOMAIN;
-                }
+                firewallRule.Profiles = (int)ParseRuleProfiles(vm.Profiles);
 
-                if (vm.Profiles.Contains("Private"))
-                {
-                    profiles |= NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PRIVATE;
-                }
-
-                if (vm.Profiles.Contains("Public"))
-                {
-                    profiles |= NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PUBLIC;
-                }
-
-                if (profiles == 0 || vm.Profiles == "All")
-                {
-                    profiles = NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_ALL;
-                }
-
-                firewallRule.Profiles = (int)profiles;
-
-                string interfaces = string.IsNullOrWhiteSpace(interfaceTypes) ? "All" : interfaceTypes;
-                try
-                {
-                    firewallRule.InterfaceTypes = interfaces;
-                }
-                catch (Exception ex)
-                {
-                    activityLogger.LogDebug($"[Warning] Failed to set InterfaceTypes to '{interfaces}'. Defaulting to All. Error: {ex.Message}");
-                    firewallRule.InterfaceTypes = "All";
-                }
-
-                stage = "checking or adding the rule in Windows Firewall";
-                // CreateRule releases the COM object even if it throws.
-                ownershipTransferred = true;
-                FirewallRuleService.CreateRule(firewallRule, requireExactRule);
-
-                activityLogger.LogChange("Advanced Rule Created", vm.Name);
+                firewallRule.InterfaceTypes = string.IsNullOrWhiteSpace(interfaceTypes) ? "All" : interfaceTypes;
+                FirewallPackageScope.Apply(firewallRule, vm.LocalAppPackageId, vm.Description, vm.Type == RuleType.UWP);
+                return firewallRule;
             }
-            catch (Exception ex)
+            catch
             {
-                activityLogger.LogException($"[FATAL] CreateSingleAdvancedRule failed for '{vm.Name}' while {stage}", ex);
+                Marshal.ReleaseComObject(firewallRule);
                 throw;
             }
-            finally
+        }
+
+        private static NET_FW_PROFILE_TYPE2_ ParseRuleProfiles(string profiles)
+        {
+            if (string.IsNullOrWhiteSpace(profiles) || profiles.Trim().Equals("All", StringComparison.OrdinalIgnoreCase))
             {
-                if (!ownershipTransferred && firewallRule != null)
-                {
-                    Marshal.ReleaseComObject(firewallRule);
-                }
+                return NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_ALL;
             }
+            NET_FW_PROFILE_TYPE2_ result = 0;
+            foreach (string profile in profiles.Split(',', StringSplitOptions.TrimEntries))
+            {
+                result |= profile.ToUpperInvariant() switch
+                {
+                    "DOMAIN" => NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_DOMAIN,
+                    "PRIVATE" => NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PRIVATE,
+                    "PUBLIC" => NET_FW_PROFILE_TYPE2_.NET_FW_PROFILE2_PUBLIC,
+                    _ => throw new ArgumentException($"Invalid firewall profile: '{profile}'.")
+                };
+            }
+            return result;
         }
 
         public static bool ParseActionString(string action, out Actions parsedAction, out Directions parsedDirection)
@@ -1948,19 +1697,25 @@ namespace MinimalFirewall
                 return false;
             }
 
-            parsedAction = action.StartsWith("Allow", StringComparison.OrdinalIgnoreCase) ? Actions.Allow : Actions.Block;
-            if (action.Contains("(All)"))
+            string verb = action.Trim().Split(' ', 2)[0];
+            if (!verb.Equals("Allow", StringComparison.OrdinalIgnoreCase) && !verb.Equals("Block", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            parsedAction = verb.Equals("Allow", StringComparison.OrdinalIgnoreCase) ? Actions.Allow : Actions.Block;
+            if (action.Contains("(All)", StringComparison.OrdinalIgnoreCase))
             {
                 parsedDirection = Directions.Incoming |
                 Directions.Outgoing;
             }
             else
             {
-                if (action.Contains("Inbound") || action.Contains("Incoming"))
+                if (action.Contains("Inbound", StringComparison.OrdinalIgnoreCase) || action.Contains("Incoming", StringComparison.OrdinalIgnoreCase))
                 {
                     parsedDirection |= Directions.Incoming;
                 }
-                if (action.Contains("Outbound") || action.Contains("Outgoing"))
+                if (action.Contains("Outbound", StringComparison.OrdinalIgnoreCase) || action.Contains("Outgoing", StringComparison.OrdinalIgnoreCase))
                 {
                     parsedDirection |= Directions.Outgoing;
                 }
@@ -1978,7 +1733,7 @@ namespace MinimalFirewall
         {
             if (!ParseActionString(action, out Actions parsedAction, out Directions parsedDirection))
             {
-                return;
+                throw new ArgumentException($"Invalid firewall action: {action}");
             }
 
             bool bothDirs = parsedDirection.HasFlag(Directions.Incoming) && parsedDirection.HasFlag(Directions.Outgoing);
@@ -1995,11 +1750,17 @@ namespace MinimalFirewall
 
         private void BuildAndCreateRule(string name, string description, string grouping, Directions direction, Actions action, int protocol, string appPath, string serviceName, RuleType ruleType, string remoteAddresses = "*")
         {
+            var vm = BuildRule(name, description, grouping, direction, action, protocol, appPath, serviceName, ruleType, remoteAddresses);
+            CreateSingleAdvancedRule(vm, "All", "");
+        }
+
+        private static AdvancedRuleViewModel BuildRule(string name, string description, string grouping, Directions direction, Actions action, int protocol, string appPath, string serviceName, RuleType ruleType, string remoteAddresses = "*")
+        {
             // MFW prefix to protect against OS overwrites
             string safeName = (name ?? string.Empty).StartsWith("MFW - ", StringComparison.OrdinalIgnoreCase) ?
                 (name ?? string.Empty) : $"MFW - {name}";
 
-            var vm = new AdvancedRuleViewModel
+            return new AdvancedRuleViewModel
             {
                 Name = safeName,
                 Description = description,
@@ -2020,7 +1781,6 @@ namespace MinimalFirewall
                 IcmpTypesAndCodes = ""
             };
 
-            CreateSingleAdvancedRule(vm, "All", "");
         }
 
         private void CreateApplicationRule(string name, string appPath, Directions direction, Actions action, int protocol, string description, string remoteAddresses = "*")
@@ -2035,12 +1795,6 @@ namespace MinimalFirewall
         {
             activityLogger.LogDebug($"Creating Service Rule: '{name}' for service '{serviceName}' with AppPath: '{appPath ?? "null"}'");
             BuildAndCreateRule(name, "", MFWConstants.MainRuleGroup, direction, action, protocol, appPath!, serviceName, RuleType.Service, remoteAddresses);
-        }
-
-        private void CreateUwpRule(string name, string packageFamilyName, Directions direction, Actions action, int protocol)
-        {
-            activityLogger.LogDebug($"Creating UWP Rule: '{name}' for PFN '{packageFamilyName}'");
-            BuildAndCreateRule(name, MFWConstants.UwpDescriptionPrefix + packageFamilyName, MFWConstants.MainRuleGroup, direction, action, protocol, "", "", RuleType.UWP);
         }
 
         public async Task DeleteGroupAsync(string groupName)
@@ -2111,26 +1865,7 @@ namespace MinimalFirewall
                 throw new ArgumentException("A wildcard definition, application path and action are required.");
             }
 
-            if (!ValidationUtility.ValidatePortString(
-                    rule.LocalPorts,
-                    out string localPortError))
-            {
-                throw new ArgumentException($"Invalid wildcard local ports '{rule.LocalPorts}': {localPortError}");
-            }
-
-            if (!ValidationUtility.ValidatePortString(
-                    rule.RemotePorts,
-                    out string remotePortError))
-            {
-                throw new ArgumentException($"Invalid wildcard remote ports '{rule.RemotePorts}': {remotePortError}");
-            }
-
-            if (!ValidationUtility.ValidateAddressString(
-                    rule.RemoteAddresses,
-                    out string remoteAddressError))
-            {
-                throw new ArgumentException($"Invalid wildcard remote addresses '{rule.RemoteAddresses}': {remoteAddressError}");
-            }
+            ValidateWildcardFilters(rule);
 
             appPath = PathResolver.NormalizePath(appPath);
 
@@ -2160,29 +1895,42 @@ namespace MinimalFirewall
                 if (directions.HasFlag(Directions.Incoming))
                 {
                     CreateWildcardRulesForDirection(
-                        appPath,
-                        targetService,
-                        targetName,
-                        Directions.Incoming,
-                        action,
-                        rule);
+                        appPath, targetService, targetName, Directions.Incoming, action, rule);
                 }
 
                 if (directions.HasFlag(Directions.Outgoing))
                 {
                     CreateWildcardRulesForDirection(
-                        appPath,
-                        targetService,
-                        targetName,
-                        Directions.Outgoing,
-                        action,
-                        rule);
+                        appPath, targetService, targetName, Directions.Outgoing, action, rule);
                 }
             }
 
-            activityLogger.LogChange(
-                "Wildcard Rule Applied",
-                $"{rule.Action} for {appPath}");
+            activityLogger.LogChange("Wildcard Rule Applied", $"{rule.Action} for {appPath}");
+        }
+
+        private static void ValidateWildcardFilters(WildcardRule rule)
+        {
+            if (!ValidationUtility.ValidatePortString(
+                    rule.LocalPorts,
+                    out string localPortError))
+            {
+                throw new ArgumentException($"Invalid wildcard local ports '{rule.LocalPorts}': {localPortError}");
+            }
+
+            if (!ValidationUtility.ValidatePortString(
+                    rule.RemotePorts,
+                    out string remotePortError))
+            {
+                throw new ArgumentException($"Invalid wildcard remote ports '{rule.RemotePorts}': {remotePortError}");
+            }
+
+            if (!ValidationUtility.ValidateAddressString(
+                    rule.RemoteAddresses,
+                    out string remoteAddressError))
+            {
+                throw new ArgumentException($"Invalid wildcard remote addresses '{rule.RemoteAddresses}': {remoteAddressError}");
+            }
+
         }
 
         private void CreateWildcardRulesForDirection(
@@ -2389,7 +2137,8 @@ namespace MinimalFirewall
                 {
                     _ = (r?.ApplicationName = PathResolver.ConvertToEnvironmentPath(r.ApplicationName));
                     return r;
-                }).Where(r => r != null && !IsBlockAllRuleName(r.Name) && !r.Name.StartsWith(TemporaryRulePrefix, StringComparison.OrdinalIgnoreCase)).ToList();
+                }).Where(r => r != null && !IsRuntimeRule(r.Name) &&
+                    !TemporaryFirewallRule.HasExpiryMarker(r.Description)).ToList();
             var wildcardRules = _wildcardRuleService.GetRules()
                 .Select(r =>
                 {
@@ -2405,51 +2154,96 @@ namespace MinimalFirewall
             return JsonSerializer.Serialize(container, ExportContainerJsonContext.Default.ExportContainer);
         }
 
-        public async Task ImportRulesAsync(string jsonContent, bool replace)
+        private static bool IsRuntimeRule(string name) =>
+            IsBlockAllRuleName(name) ||
+            name.StartsWith(TemporaryFirewallRule.Prefix, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, CryptoRuleName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(name, DhcpRuleName, StringComparison.OrdinalIgnoreCase);
+
+        public Task ImportRulesAsync(string jsonContent, bool replace) =>
+            (BackgroundTaskService ?? throw new InvalidOperationException("The firewall task queue is unavailable."))
+                .ImportRulesAsync(new ImportRulesPayload { JsonContent = jsonContent, Replace = replace });
+
+        internal void ImportRules(string jsonContent, bool replace)
         {
-            if (BackgroundTaskService == null)
+            using var document = JsonDocument.Parse(jsonContent);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
-                activityLogger.LogDebug("[Import] BackgroundTaskService is not available.");
-                return;
+                throw new JsonException("The file is not a Minimal Firewall rules backup.");
+            }
+            bool hasAdvanced = root.TryGetProperty(nameof(ExportContainer.AdvancedRules), out _);
+            bool hasWildcards = root.TryGetProperty(nameof(ExportContainer.WildcardRules), out _);
+            if ((!hasAdvanced && !hasWildcards) || (replace && (!hasAdvanced || !hasWildcards)))
+            {
+                throw new JsonException("The backup is missing a rule list.");
+            }
+            var container = root.Deserialize(ExportContainerJsonContext.Default.ExportContainer);
+            if (container?.AdvancedRules == null || container.WildcardRules == null)
+            {
+                throw new JsonException("The backup contains an invalid rule list.");
             }
 
-            try
+            foreach (var wildcard in container.WildcardRules)
             {
-                var container = JsonSerializer.Deserialize(jsonContent, ExportContainerJsonContext.Default.ExportContainer);
-                if (container == null)
+                if (wildcard == null)
                 {
-                    activityLogger.LogDebug("[Import] Failed to deserialize JSON content.");
-                    return;
+                    throw new JsonException("The backup contains a missing wildcard definition.");
                 }
-
-                if (replace)
+                wildcard.FolderPath = PathResolver.ConvertFromEnvironmentPath(wildcard.FolderPath);
+                if (string.IsNullOrWhiteSpace(wildcard.FolderPath) || !Path.IsPathFullyQualified(wildcard.FolderPath) ||
+                    (!wildcard.IsIgnore && !IsWildcardAction(wildcard.Action)) ||
+                    wildcard.Protocol is < 0 or > 256)
                 {
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.DeleteallFirewallRules, new object()));
+                    throw new ArgumentException($"Invalid wildcard folder, action, or protocol for '{wildcard.FolderPath}'.");
                 }
-
-                foreach (var ruleVm in container.AdvancedRules ?? [])
+                ValidateWildcardFilters(wildcard);
+                if (!wildcard.IsIgnore && wildcard.Protocol is not (6 or 17 or 256) &&
+                    (!IsAny(wildcard.LocalPorts) || !IsAny(wildcard.RemotePorts)))
                 {
-                    if (ruleVm == null) continue;
-                    ruleVm.ApplicationName = PathResolver.ConvertFromEnvironmentPath(ruleVm.ApplicationName);
-                    var payload = new CreateAdvancedRulePayload { ViewModel = ruleVm, InterfaceTypes = ruleVm.InterfaceTypes, IcmpTypesAndCodes = ruleVm.IcmpTypesAndCodes };
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.CreateAdvancedRule, payload));
+                    throw new ArgumentException($"The port filters do not match the protocol for wildcard '{wildcard.FolderPath}'.");
                 }
-
-                foreach (var wildcardRule in container.WildcardRules ?? [])
-                {
-                    wildcardRule.FolderPath = PathResolver.ConvertFromEnvironmentPath(wildcardRule.FolderPath);
-                    BackgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.AddWildcardRule, wildcardRule));
-                }
-
-                // Wait for the queue to drain
-                await BackgroundTaskService.WhenIdleAsync();
-
-                activityLogger.LogChange("Rules Imported", $"Imported {container.AdvancedRules?.Count ?? 0} advanced rules and {container.WildcardRules?.Count ?? 0} wildcard rules. Replace: {replace}");
             }
-            catch (JsonException ex)
+
+            var replacements = new List<FirewallRuleService.FirewallRuleSnapshot>();
+            foreach (var rule in container.AdvancedRules)
             {
-                activityLogger.LogException("ImportRules", ex);
+                if (rule == null || string.IsNullOrWhiteSpace(rule.Name))
+                {
+                    throw new JsonException("The backup contains a rule without a name.");
+                }
+                if (IsRuntimeRule(rule.Name) || TemporaryFirewallRule.HasExpiryMarker(rule.Description))
+                {
+                    continue;
+                }
+                if (!rule.Name.StartsWith("MFW - ", StringComparison.OrdinalIgnoreCase))
+                {
+                    rule.Name = $"MFW - {rule.Name}";
+                }
+                if (string.IsNullOrWhiteSpace(rule.Description) && !string.IsNullOrWhiteSpace(rule.AutoAllowedPublisher))
+                {
+                    rule.Description = $"{MFWConstants.AutoAllowPublisherPrefix}{rule.AutoAllowedPublisher}]";
+                }
+                if (!string.IsNullOrWhiteSpace(rule.ApplicationName) && rule.ApplicationName != "*")
+                {
+                    rule.ApplicationName = ValidateExecutablePath(PathResolver.ConvertFromEnvironmentPath(rule.ApplicationName));
+                }
+                else
+                {
+                    rule.ApplicationName = "";
+                }
+                replacements.AddRange(PrepareRuleDirections(rule));
             }
+
+            FirewallRuleService.ImportRuleBatch(replacements, IsRuntimeRule, replace,
+                () => _wildcardRuleService.ImportRules(container.WildcardRules, replace));
+            activityLogger.LogChange("Rules Imported", replace ? "Rule replacement completed." : "Rule merge completed.");
         }
+
+        private static bool IsWildcardAction(string? action) =>
+            action?.Trim().ToUpperInvariant() is "ALLOW" or "BLOCK" or
+                "ALLOW (ALL)" or "BLOCK (ALL)" or
+                "ALLOW (INBOUND)" or "BLOCK (INBOUND)" or "ALLOW (INCOMING)" or "BLOCK (INCOMING)" or
+                "ALLOW (OUTBOUND)" or "BLOCK (OUTBOUND)" or "ALLOW (OUTGOING)" or "BLOCK (OUTGOING)";
     }
 }
