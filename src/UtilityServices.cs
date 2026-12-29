@@ -1,9 +1,10 @@
 using DarkModeForms;
 using System.Diagnostics;
-using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Xml.Linq;
 using NetFwTypeLib;
 using System;
 
@@ -123,6 +124,7 @@ namespace MinimalFirewall
             {
                 FileName = fileName,
                 Arguments = arguments,
+                WorkingDirectory = Environment.SystemDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,
@@ -201,118 +203,148 @@ namespace MinimalFirewall
 
     public class StartupService
     {
+        private const string TaskName = "MinimalFirewall Startup";
+        private const string TrayArgument = "-tray";
         private const string RegistryKeyPath = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
-        private readonly string? _appName;
-        private readonly string? _appPath;
-        private readonly string _taskName;
+        private const int FileNotFound = unchecked((int)0x80070002);
+        private const int TaskCreateOrUpdate = 6;
+        private const int TaskLogonInteractiveToken = 3;
+        private static readonly XNamespace TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
-        public StartupService()
+        public string? SetStartup(bool isEnabled)
         {
-            _appName = Assembly.GetExecutingAssembly().GetName().Name;
-            _appPath = Environment.ProcessPath;
-            if (_appName != null)
-            {
-                _taskName = _appName + " Startup";
-            }
-            else
-            {
-                _taskName = "MinimalFirewall Startup";
-            }
-        }
-
-        public void SetStartup(bool isEnabled)
-        {
-            if (string.IsNullOrEmpty(_appName) || string.IsNullOrEmpty(_appPath))
-            {
-                return;
-            }
-
             try
             {
-                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegistryKeyPath, true);
-                if (key?.GetValue(_appName) != null)
+                var schedulerType = Type.GetTypeFromProgID("Schedule.Service", throwOnError: true)!;
+                dynamic scheduler = Activator.CreateInstance(schedulerType)!;
+                scheduler.Connect();
+                dynamic folder = scheduler.GetFolder("\\");
+
+                if (isEnabled)
                 {
-                    key.DeleteValue(_appName, false);
-                }
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[Startup] Failed to remove old registry key: {ex.Message}");
-            }
-
-            if (isEnabled)
-            {
-                string arguments = $"/create /tn \"{_taskName}\" /tr \"\\\"{_appPath}\\\" -tray\" /sc onlogon /rl highest /f";
-                Execute("schtasks.exe", arguments, out _, out _);
-            }
-            else
-            {
-                string arguments = $"/delete /tn \"{_taskName}\" /f";
-                Execute("schtasks.exe", arguments, out _, out _);
-            }
-        }
-
-        public void VerifyAndCorrectStartupTaskPath()
-        {
-            if (string.IsNullOrEmpty(_taskName) || string.IsNullOrEmpty(_appPath))
-            {
-                return;
-            }
-
-            string arguments = $"/query /tn \"{_taskName}\" /v /fo CSV /nh";
-            Execute("schtasks.exe", arguments, out string? output, out string? error);
-
-            if (!string.IsNullOrEmpty(error) || string.IsNullOrEmpty(output))
-            {
-                Debug.WriteLine($"[Startup] Could not query task '{_taskName}'. It might not exist. Error: {error}");
-                return;
-            }
-            try
-            {
-                var parts = output.Split('"');
-                string storedPath = string.Empty;
-                foreach (var part in parts)
-                {
-                    if (part.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    string appPath = Environment.ProcessPath ?? throw new InvalidOperationException("The executable path is unavailable.");
+                    using var identity = WindowsIdentity.GetCurrent();
+                    string userSid = identity.User?.Value ?? throw new InvalidOperationException("The current Windows user is unavailable.");
+                    XElement? task = ReadTask(folder);
+                    if (task == null || !MatchesStartupTask(task, appPath, userSid, identity.Name))
                     {
-                        storedPath = part;
-                        break;
+                        string xml = CreateStartupTask(appPath, userSid);
+                        folder.RegisterTask(TaskName, xml, TaskCreateOrUpdate, userSid, null, TaskLogonInteractiveToken, null);
+                    }
+                }
+                else
+                {
+                    try
+                    {
+                        folder.DeleteTask(TaskName, 0);
+                    }
+                    catch (Exception ex) when (ex.HResult == FileNotFound)
+                    {
+                        // The task is already removed.
                     }
                 }
 
-                if (string.IsNullOrEmpty(storedPath))
-                {
-                    Debug.WriteLine($"[Startup] Could not parse executable path from schtasks output: {output}");
-                    return;
-                }
-
-                string normalizedStoredPath = PathResolver.NormalizePath(storedPath);
-                string normalizedCurrentPath = PathResolver.NormalizePath(_appPath);
-
-                if (!normalizedStoredPath.Equals(normalizedCurrentPath, StringComparison.OrdinalIgnoreCase))
-                {
-                    Debug.WriteLine($"[Startup] Mismatch detected. Stored: '{normalizedStoredPath}', Current: '{normalizedCurrentPath}'. Correcting task.");
-                    SetStartup(true);
-                }
+                RemoveLegacyRunEntry();
+                return null;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is COMException or UnauthorizedAccessException or
+                InvalidOperationException or System.Xml.XmlException)
             {
-                Debug.WriteLine($"[Startup] Error during startup path verification: {ex.Message}");
+                Debug.WriteLine($"[Startup] Could not {(isEnabled ? "enable" : "disable")} startup: {ex}");
+                return ex.Message;
             }
         }
 
-        private static void Execute(string fileName, string arguments, out string output, out string error)
+        private static XElement? ReadTask(dynamic folder)
         {
-            ProcessHelper.RunHiddenCommand(fileName, arguments, out output, out error);
-            if (!string.IsNullOrEmpty(error))
+            try
             {
-                Debug.WriteLine($"[Startup ERROR]: {error}");
+                string xml = folder.GetTask(TaskName).Xml;
+                return XElement.Parse(xml);
+            }
+            catch (Exception ex) when (ex.HResult == FileNotFound)
+            {
+                return null;
+            }
+        }
+
+        private static bool MatchesStartupTask(XElement task, string appPath, string userSid, string userName)
+        {
+            XNamespace ns = TaskNamespace;
+            var trigger = task.Element(ns + "Triggers")?.Element(ns + "LogonTrigger");
+            var principal = task.Element(ns + "Principals")?.Element(ns + "Principal");
+            var action = task.Element(ns + "Actions")?.Element(ns + "Exec");
+            var settings = task.Element(ns + "Settings");
+
+            return (bool?)settings?.Element(ns + "Enabled") != false
+                && (bool?)settings?.Element(ns + "DisallowStartIfOnBatteries") == false
+                && (bool?)settings?.Element(ns + "StopIfGoingOnBatteries") == false
+                && (string?)settings?.Element(ns + "ExecutionTimeLimit") == "PT0S"
+                && (bool?)trigger?.Element(ns + "Enabled") != false
+                && IsTaskUser((string?)trigger?.Element(ns + "UserId"), userSid, userName)
+                && IsTaskUser((string?)principal?.Element(ns + "UserId"), userSid, userName)
+                && (string?)principal?.Element(ns + "LogonType") == "InteractiveToken"
+                && (string?)principal?.Element(ns + "RunLevel") == "HighestAvailable"
+                && string.Equals((string?)action?.Element(ns + "Command"), appPath, StringComparison.OrdinalIgnoreCase)
+                && (string?)action?.Element(ns + "Arguments") == TrayArgument;
+        }
+
+        private static bool IsTaskUser(string? taskUser, string userSid, string userName)
+        {
+            return string.Equals(taskUser, userSid, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(taskUser, userName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string CreateStartupTask(string appPath, string userSid)
+        {
+            XNamespace ns = TaskNamespace;
+            return new XElement(ns + "Task", new XAttribute("version", "1.2"),
+                new XElement(ns + "Triggers",
+                    new XElement(ns + "LogonTrigger",
+                        new XElement(ns + "UserId", userSid))),
+                new XElement(ns + "Principals",
+                    new XElement(ns + "Principal", new XAttribute("id", "Author"),
+                        new XElement(ns + "UserId", userSid),
+                        new XElement(ns + "LogonType", "InteractiveToken"),
+                        new XElement(ns + "RunLevel", "HighestAvailable"))),
+                new XElement(ns + "Settings",
+                    new XElement(ns + "DisallowStartIfOnBatteries", false),
+                    new XElement(ns + "StopIfGoingOnBatteries", false),
+                    new XElement(ns + "ExecutionTimeLimit", "PT0S")),
+                new XElement(ns + "Actions", new XAttribute("Context", "Author"),
+                    new XElement(ns + "Exec",
+                        new XElement(ns + "Command", appPath),
+                        new XElement(ns + "Arguments", TrayArgument)))).ToString();
+        }
+
+        private static void RemoveLegacyRunEntry()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegistryKeyPath, writable: true);
+                key?.DeleteValue("MinimalFirewall", throwOnMissingValue: false);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                Debug.WriteLine($"[Startup] Failed to remove old registry entry: {ex.Message}");
             }
         }
     }
 
     public static class ProcessHelper
     {
+        internal static string WindowsPowerShellPath { get; } = Path.Combine(
+            Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+
+        // Both PowerShell helpers use inbox modules. Keep autoloading out of user-writable folders.
+        internal const string UseBuiltInPowerShellModules = "$env:PSModulePath = $PSHOME + '\\Modules'; ";
+
+        internal static void ShowInExplorer(string path)
+        {
+            string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            Process.Start(explorer, $"/select, \"{path}\"");
+        }
+
         public static void RunHiddenCommand(string fileName, string arguments, out string output, out string error)
         {
             string safePath = Path.IsPathRooted(fileName) ? fileName : Path.Combine(Environment.SystemDirectory, fileName);
@@ -322,6 +354,7 @@ namespace MinimalFirewall
             {
                 FileName = safePath,
                 Arguments = arguments,
+                WorkingDirectory = Environment.SystemDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardError = true,

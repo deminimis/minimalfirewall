@@ -17,13 +17,33 @@ Search matches the executable name or full path. Different executable paths rema
 
 The explicit allow/block filters include disabled rules; each rule's enabled state remains visible. A summary describes explicit executable rules, never an effective global Allowed/Blocked state. Global rules, package identities, policies, and other firewall constraints can also affect traffic. Advanced Rules, auditing, and live monitoring remain accessible through their existing tabs.
 
-Reported blocked attempts come from the existing pending-notification stream. Its existing filtering, duplicate suppression, snoozing, and automatic decisions remain unchanged. This is a bounded session history of reports, not a complete Windows firewall audit or a live connection log. Reports remain available after a dashboard decision. An absent report does not imply that no connection was blocked.
+Reported blocked attempts include pending notifications, outbound blocks despite an apparent allow, and outbound `svchost.exe` blocks seen while another alert for that executable is pending. Repeated reports for the same endpoint and filter are grouped. The list holds up to 500 reports for the current session.
 
 Publisher names appear only when existing auto-allow rule metadata supplies them. This metadata does not establish the current file's signature status. No new signature checks or trust decisions run in this view.
 
 Allow/Block uses the existing application-rule operation. The direction selector defaults to outbound. Before queuing an action, confirmation identifies the full executable path and explains that all profiles, protocols, ports, addresses, and services using that executable are covered. Existing rules in the selected direction, including scoped and third-party rules, are replaced. Allow can also remove Minimal Firewall general block rules in either direction. These are existing operation semantics, disclosed explicitly by the new view.
 
 Edit opens the existing advanced rule editor for the individual selected rule. It replaces that rule only, using the existing queue. Existing firewall rule creation, persistence, and enforcement implementations are unchanged.
+
+## Troubleshoot a blocked connection
+
+1. Reproduce the problem with Minimal Firewall running and Lockdown Mode on. Note the time and any error code.
+2. Open **Applications**, select the executable, and open **Reported blocked attempts (session)**. For Windows Update or BITS, start with `svchost.exe` and check the **Service** column. Compare the time, remote address, port, and **Filter origin**. For a pending alert, you can also right-click it on the **Dashboard** and choose **Show Blocking Rule Info**.
+3. If **Filter origin** is a rule ID, look it up in PowerShell. Replace `<filter origin>` with the value from the report:
+
+   ```powershell
+   Get-NetFirewallRule -PolicyStore ActiveStore -Name '<filter origin>'
+   ```
+
+   An explicit block rule takes priority over an allow rule. If the origin is a default filter name, see Microsoft's [Filter Origin Audit Log](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/filter-origin-documentation).
+
+If nothing shows up in Minimal Firewall, check **Event Viewer → Windows Logs → Security** for [event 5157](https://learn.microsoft.com/en-us/windows/security/threat-protection/auditing/event-5157) near the time of the failure. Older events may only have a **Filter Run-Time ID**; you can look for it in `netsh wfp show filters` output, but the ID can change. If you're reporting a bug, include the timestamp, error code, executable, service, remote endpoint, and filter origin or runtime ID.
+
+### Service Host downloads in Lockdown
+
+`svchost.exe` hosts Windows services such as Delivery Optimization (`DoSvc`) and BITS. The **Service** column may identify which services were running in that process. Event 5157 doesn't tell Minimal Firewall which service SID was in the connection's token, or which app requested a download. A user-owned transfer can therefore fall through to Lockdown's default block even with a service-scoped allow rule enabled. An allow for one hosted service also doesn't cover other services.
+
+For an outbound TCP or UDP attempt blocked by **Default Outbound**, select the attempt under **Applications → Reported blocked attempts (session)** and choose **Create destination rule…**. This is also available on older audits without a filter origin. The editor starts with the observed IP address and port. Keep those values or enter a known exact hostname such as `downloads.claude.ai` and the required port. The rule applies to any service using that `svchost.exe` path for the specified destination and ports. Minimal Firewall resolves hostnames to IP addresses, which can change or be shared. Enter exact hostnames; wildcard domains aren't supported.
 
 ## Validation
 
