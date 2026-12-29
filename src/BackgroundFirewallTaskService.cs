@@ -63,6 +63,7 @@ namespace MinimalFirewall
         public event Action<int>? QueueCountChanged;
         public event Action<string>? StatusChanged;
         public event Action? WildcardRulesChanged;
+        public event Action<string>? RuleDecisionFailed;
 
         public BackgroundFirewallTaskService(
             FirewallActionsService actionsService,
@@ -86,6 +87,14 @@ namespace MinimalFirewall
 
         internal Task<bool> AddWildcardRuleAsync(WildcardRule rule) =>
             EnqueueAndWaitAsync(FirewallTaskType.AddWildcardRule, rule, "Saving wildcard definition...");
+
+        internal async Task ImportRulesAsync(ImportRulesPayload payload)
+        {
+            if (!await EnqueueAndWaitAsync(FirewallTaskType.ImportRules, payload, "Importing firewall rules..."))
+            {
+                throw new InvalidOperationException("The firewall task queue closed before the import could be confirmed.");
+            }
+        }
 
         private async Task<bool> EnqueueAndWaitAsync(FirewallTaskType taskType, object payload, string description)
         {
@@ -194,6 +203,7 @@ namespace MinimalFirewall
             SafeInvoke(StatusChanged, task.Description);
             TaskResult result = TaskResult.None;
             bool succeeded = false;
+            Exception? failure = null;
 
             try
             {
@@ -213,21 +223,21 @@ namespace MinimalFirewall
             }
             catch (COMException comEx)
             {
-                RecordOperationFailure(comEx);
+                failure = comEx;
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}-COM",
                     comEx);
             }
             catch (InvalidComObjectException invComEx)
             {
-                RecordOperationFailure(invComEx);
+                failure = invComEx;
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}-InvalidCOM",
                     invComEx);
             }
             catch (Exception ex)
             {
-                RecordOperationFailure(ex);
+                failure = ex;
                 _activityLogger.LogException(
                     $"BackgroundTask-{task.TaskType}",
                     ex);
@@ -239,22 +249,42 @@ namespace MinimalFirewall
                 int queueCount = SafeQueueCount();
 
                 // A wildcard can add some concrete rules before a later rule fails.
-                if (task.TaskType == FirewallTaskType.ApplyWildcardMatch ||
+                if (task.TaskType is FirewallTaskType.ApplyWildcardMatch or FirewallTaskType.ImportRules ||
+                    (failure != null && task.TaskType is FirewallTaskType.ApplyApplicationRule or
+                        FirewallTaskType.ApplyServiceRule or FirewallTaskType.ApplyUwpRule or FirewallTaskType.ProcessPendingConnection) ||
                     (result.RequiresCacheInvalidation && queueCount == 0))
                 {
                     _dataService.InvalidateRuleCache();
                     _activityLogger.LogDebug("[Cache] Invalidated MFW Rules cache after rule changes.");
                 }
 
-                if (result.RequiresWildcardRefresh && queueCount == 0)
+                if (result.RequiresWildcardRefresh && (queueCount == 0 || task.TaskType == FirewallTaskType.ImportRules))
                 {
                     SafeInvoke(WildcardRulesChanged);
+                }
+
+                if (failure != null && (task.TaskType != FirewallTaskType.ImportRules || task.Completion == null))
+                {
+                    RecordOperationFailure(failure);
+                    if (task.Payload is ApplyApplicationRulePayload { AutoAllowedPublisher: null or "" } or
+                        ApplyServiceRulePayload or ApplyUwpRulePayload ||
+                        task.Payload is ProcessPendingConnectionPayload pending && !SystemIcmpv6Rule.AppliesTo(pending.PendingConnection))
+                    {
+                        SafeInvoke(RuleDecisionFailed, failure.Message);
+                    }
                 }
 
                 SafeInvoke(QueueCountChanged, queueCount);
                 Interlocked.Decrement(ref _outstandingWork);
                 SignalIdleIfQuiescent();
-                task.Completion?.TrySetResult(succeeded);
+                if (task.TaskType == FirewallTaskType.ImportRules && failure != null)
+                {
+                    task.Completion?.TrySetException(failure);
+                }
+                else
+                {
+                    task.Completion?.TrySetResult(succeeded);
+                }
             }
         }
 
@@ -375,7 +405,8 @@ namespace MinimalFirewall
                     p => _actionsService.CreateAdvancedRule(
                         p.ViewModel,
                         p.InterfaceTypes,
-                        p.IcmpTypesAndCodes),
+                        p.IcmpTypesAndCodes,
+                        p.RequireExactRule),
                     TaskResult.CacheOnly),
 
                             [FirewallTaskType.EditAdvancedRule] =
@@ -446,8 +477,8 @@ namespace MinimalFirewall
                 p => _actionsService.RemoveWildcardDefinitionOnly(p.Wildcard), TaskResult.WildcardOnly),
                 [FirewallTaskType.DeleteallFirewallRules] = new ActionHandler<object>(
                 _ => _actionsService.DeleteallFirewallRules(), TaskResult.CacheOnly),
-                [FirewallTaskType.ImportRules] = new AsyncActionHandler<ImportRulesPayload>(
-                async p => await _actionsService.ImportRulesAsync(p.JsonContent, p.Replace), TaskResult.CacheOnly)
+                [FirewallTaskType.ImportRules] = new ActionHandler<ImportRulesPayload>(
+                 p => _actionsService.ImportRules(p.JsonContent, p.Replace), new TaskResult(true, true))
             };
             return map;
         }
