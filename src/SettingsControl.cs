@@ -364,7 +364,6 @@ namespace MinimalFirewall
             }
 
             _appSettings.CloseToTray = closeToTraySwitch.Checked;
-            _appSettings.StartOnSystemStartup = startOnStartupSwitch.Checked;
             // Preserve "Auto" theme — the live AutoThemeSwitch_CheckedChanged handler already keeps
             // _appSettings.Theme in sync; this line only runs on form close and must not clobber it.
             _appSettings.Theme = autoThemeSwitch.Checked ? "Auto" : (darkModeSwitch.Checked ? "Dark" : "Light");
@@ -461,11 +460,22 @@ namespace MinimalFirewall
 
         private void StartOnStartupSwitch_CheckedChanged(object? sender, EventArgs e)
         {
-            if (_appSettings != null && _startupService != null)
+            bool isEnabled = startOnStartupSwitch.Checked;
+            if (_appSettings == null || _startupService == null || isEnabled == _appSettings.StartOnSystemStartup)
             {
-                _appSettings.StartOnSystemStartup = startOnStartupSwitch.Checked;
-                _startupService.SetStartup(_appSettings.StartOnSystemStartup);
+                return;
             }
+
+            string? error = _startupService.SetStartup(isEnabled);
+            if (error != null)
+            {
+                startOnStartupSwitch.Checked = _appSettings.StartOnSystemStartup;
+                MessageBox.Show(this, $"Could not {(isEnabled ? "enable" : "disable")} Start with Windows.\n\n{error}",
+                    "Start with Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _appSettings.StartOnSystemStartup = isEnabled;
         }
 
         private void PopupsSwitch_CheckedChanged(object? sender, EventArgs e)
@@ -744,14 +754,22 @@ namespace MinimalFirewall
                 {
                     string jsonContent = await File.ReadAllTextAsync(openDialog.FileName);
                     await _actionsService.ImportRulesAsync(jsonContent, replace);
-                    await (DataRefreshRequested?.Invoke() ?? Task.CompletedTask);
-
-                    string successMsg = replace ? "All rules have been replaced successfully." : "Rules have been successfully imported and added.";
-                    Messenger.MessageBox(successMsg, "Import Complete", MessageBoxButtons.OK, MsgIcon.Success);
                 }
                 catch (Exception ex)
                 {
                     Messenger.MessageBox($"An error occurred during import: {ex.Message}", "Import Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+
+                string successMsg = replace ? "Minimal Firewall rules have been replaced." : "The rules have been imported.";
+                Messenger.MessageBox(successMsg, "Import Complete", MessageBoxButtons.OK, MsgIcon.Success);
+                try
+                {
+                    await (DataRefreshRequested?.Invoke() ?? Task.CompletedTask);
+                }
+                catch (Exception ex)
+                {
+                    _activityLogger.LogException("Refresh after rule import", ex);
                 }
             }
         }
@@ -764,7 +782,7 @@ namespace MinimalFirewall
         private async void ImportReplaceButton_Click(object? sender, EventArgs e)
         {
             var confirmResult = Messenger.MessageBox(
-                "WARNING: This will delete ALL current Minimal Firewall rules before importing the new ones. This action cannot be undone.\n\nAre you sure you want to continue?",
+                "Replace your current Minimal Firewall rules with the rules in a backup file?",
                 "Confirm Replace", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
 
             if (confirmResult == DialogResult.Yes)

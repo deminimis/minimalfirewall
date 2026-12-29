@@ -25,6 +25,7 @@ namespace MinimalFirewall
         private readonly AppSettings _appSettings;
         public AdvancedRuleViewModel? RuleVm { get; private set; }
         private readonly AdvancedRuleViewModel? _originalRuleVm;
+        private readonly bool _serviceHostDestinationRule;
 
         public CreateAdvancedRuleForm(FirewallActionsService actionsService, AppSettings appSettings)
         {
@@ -97,6 +98,46 @@ namespace MinimalFirewall
             {
                 remoteAddressTextBox.Text = pending.RemoteAddress;
             }
+        }
+
+        // Creates an allow rule for one blocked Service Host destination; serviceHostDestination selects this constructor.
+        internal CreateAdvancedRuleForm(FirewallActionsService actionsService, PendingConnectionViewModel attempt, AppSettings appSettings, bool serviceHostDestination)
+            : this(actionsService, appSettings)
+        {
+            if (!attempt.CanCreateServiceHostDestinationRule)
+            {
+                throw new ArgumentException("A blocked outbound Service Host destination is required.", nameof(attempt));
+            }
+
+            _serviceHostDestinationRule = true;
+            Text = "Create Service Host Destination Rule";
+            PopulateFormFromRule(new AdvancedRuleViewModel
+            {
+                Name = $"MFW - svchost.exe - {attempt.ProtocolDisplay} {attempt.RemoteAddress}:{attempt.RemotePort}",
+                Description = "Applies to any service hosted in this executable, for the selected destination and port.",
+                IsEnabled = true,
+                Grouping = MFWConstants.MainRuleGroup,
+                Status = "Allow",
+                Direction = Directions.Outgoing,
+                Protocol = int.Parse(attempt.Protocol),
+                ApplicationName = attempt.AppPath,
+                RemoteAddresses = attempt.RemoteAddress,
+                RemotePorts = attempt.RemotePort,
+                LocalAddresses = "*",
+                LocalPorts = "*",
+                Profiles = "All",
+                InterfaceTypes = "All"
+            });
+
+            programPathTextBox.ReadOnly = true;
+            browseButton.Enabled = false;
+            serviceNameTextBox.ReadOnly = true;
+            labelService.Text = "Service (Any):";
+            browseServiceButton.Enabled = false;
+            inboundRadioButton.Enabled = false;
+            bothDirRadioButton.Enabled = false;
+            protocolComboBox.Enabled = false;
+            toolTip1.SetToolTip(remoteAddressTextBox, "Use the observed address or replace it with a known exact hostname.");
         }
 
         public CreateAdvancedRuleForm(
@@ -499,6 +540,15 @@ namespace MinimalFirewall
             string finalRemoteAddresses = "*";
             string domainTag = "";
 
+            if (_serviceHostDestinationRule &&
+                !finalRemotePorts.Split(',', StringSplitOptions.TrimEntries)
+                    .All(port => ushort.TryParse(port, out ushort number) && number > 0))
+            {
+                Messenger.MessageBox("Enter one or more specific remote port numbers.", "Validation Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                remotePortsTextBox.Focus();
+                return;
+            }
+
             if (!string.IsNullOrWhiteSpace(rawRemoteAddress) && rawRemoteAddress != "*")
             {
                 var resolvedIps = new List<string>();
@@ -512,7 +562,7 @@ namespace MinimalFirewall
                 foreach (var part in parts)
                 {
                     bool isKeyword = new[] { "LocalSubnet", "DNS", "DHCP", "WINS", "DefaultGateway" }.Contains(part, StringComparer.OrdinalIgnoreCase);
-                    bool isIpOrSubnet = Uri.CheckHostName(part) == UriHostNameType.IPv4 || Uri.CheckHostName(part) == UriHostNameType.IPv6 || part.Contains('/') || part.Contains('-');
+                    bool isIpOrSubnet = System.Net.IPAddress.TryParse(part, out _) || IPAddressRange.TryParse(part, out _);
 
                     if (isKeyword || isIpOrSubnet)
                     {
@@ -523,6 +573,11 @@ namespace MinimalFirewall
                         try
                         {
                             var ips = await System.Net.Dns.GetHostAddressesAsync(part);
+                            if (ips.Length == 0 || (_serviceHostDestinationRule &&
+                                !ips.All(ip => PendingConnectionViewModel.IsConcreteDestinationAddress(ip.ToString()))))
+                            {
+                                throw new InvalidOperationException("DNS did not return usable destination addresses.");
+                            }
                             resolvedIps.AddRange(ips.Select(ip => ip.ToString()));
                             domains.Add(part);
                         }
@@ -559,6 +614,7 @@ namespace MinimalFirewall
                 ProtocolName = selectedProtocol.Name,
                 ApplicationName = programPathTextBox.Text.Trim(),
                 ServiceName = serviceNameTextBox.Text.Trim(),
+                LocalAppPackageId = _originalRuleVm?.LocalAppPackageId ?? string.Empty,
 
                 LocalPorts = finalLocalPorts.Trim(),
                 RemotePorts = finalRemotePorts.Trim(),
@@ -722,6 +778,16 @@ namespace MinimalFirewall
         private void RemoteAddressTextBox_Validating(object sender, CancelEventArgs e)
         {
             string input = remoteAddressTextBox.Text.Trim();
+            if (_serviceHostDestinationRule)
+            {
+                bool isExactHostname = input.Contains('.') && !input.Contains('*') &&
+                    Uri.CheckHostName(input) == UriHostNameType.Dns &&
+                    !IPAddressRange.TryParse(input, out _);
+                e.Cancel = !PendingConnectionViewModel.IsConcreteDestinationAddress(input) && !isExactHostname;
+                errorProvider1.SetError(remoteAddressTextBox, e.Cancel ? "Enter one IP address or exact hostname." : string.Empty);
+                return;
+            }
+
             if (string.IsNullOrWhiteSpace(input) || input == "*")
             {
                 errorProvider1.SetError(remoteAddressTextBox, string.Empty);
@@ -732,7 +798,7 @@ namespace MinimalFirewall
             foreach (var part in parts)
             {
                 bool isKeyword = new[] { "LocalSubnet", "DNS", "DHCP", "WINS", "DefaultGateway" }.Contains(part, StringComparer.OrdinalIgnoreCase);
-                bool isIpOrSubnet = Uri.CheckHostName(part) == UriHostNameType.IPv4 || Uri.CheckHostName(part) == UriHostNameType.IPv6 || part.Contains('/') || part.Contains('-');
+                bool isIpOrSubnet = System.Net.IPAddress.TryParse(part, out _) || IPAddressRange.TryParse(part, out _);
                 bool isDomain = Uri.CheckHostName(part) == UriHostNameType.Dns;
 
                 if (!isKeyword && !isIpOrSubnet && !isDomain)

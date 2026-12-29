@@ -22,6 +22,7 @@ internal static class PopupChecks
         Check(NotifierForm.BuildConnectionDetails(new PendingConnectionViewModel { AppPath = @"C:\Missing\app.exe" }).Single() == ("Path", @"C:\Missing\app.exe"),
             "Popup details must fall back to the path for a missing file.");
         CheckIgnoreOptions(sample);
+        CheckServiceHostDestinationEditor();
         using (var system = new NotifierForm(new PendingConnectionViewModel
         {
             AppPath = "System", Direction = "Incoming", Protocol = "58", ProcessId = "4",
@@ -160,6 +161,31 @@ internal static class PopupChecks
             }
         }
         Console.WriteLine("Popup bounds, layout, large-font, default-button and Ignore duration checks passed.");
+    }
+
+    private static void CheckServiceHostDestinationEditor()
+    {
+        var pending = new PendingConnectionViewModel
+        {
+            AppPath = Path.Combine(Environment.SystemDirectory, "svchost.exe"),
+            ServiceName = "DoSvc",
+            Direction = "Outgoing",
+            Protocol = "6",
+            RemoteAddress = "192.0.2.1",
+            RemotePort = "443",
+            FilterOrigin = "Default Outbound"
+        };
+        using var editor = new CreateAdvancedRuleForm(null!, pending, new AppSettings(), serviceHostDestination: true);
+        editor.Show();
+        ValidateLayout(editor);
+
+        var fields = Descendants(editor).OfType<TextBox>().ToDictionary(control => control.Name);
+        Check(fields["programPathTextBox"].ReadOnly && fields["serviceNameTextBox"].ReadOnly,
+            "Keep the program and Any service scope fixed while editing the destination.");
+        ((Button)editor.AcceptButton!).PerformClick();
+        Check(editor.RuleVm is { Direction: Directions.Outgoing, Protocol: 6, Status: "Allow",
+            ServiceName: "", RemoteAddresses: "192.0.2.1", RemotePorts: "443" } rule &&
+            rule.ApplicationName == pending.AppPath, "The editor must build an outbound rule scoped to the reviewed endpoint.");
     }
 
     private static void CheckIgnoreOptions(PendingConnectionViewModel sample)

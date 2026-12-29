@@ -193,7 +193,7 @@ namespace MinimalFirewall
                 Debug.WriteLine($"[WARN] NotifierForm could not read version info: {ex.Message}");
             }
 
-            Add("Service", pending.ServiceName);
+            Add(pending.IsServiceHost ? "Hosted service(s)" : "Service", pending.ServiceName);
             if (SystemIcmpv6Rule.AppliesTo(pending))
             {
                 Add("Remote", pending.RemoteAddress);
