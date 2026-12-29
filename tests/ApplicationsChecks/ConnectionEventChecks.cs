@@ -26,20 +26,24 @@ internal static class ConnectionEventChecks
         await Check("Executable targeting the same group", shouldNotify: true, app: @"C:\Fixture\app.exe");
         await Check("System with an attributed service", shouldNotify: true, service: "ExampleService");
         await Check("Non-System PID", shouldNotify: true, pid: "0");
-        await Check("System UDP to the same group", shouldNotify: true, protocol: "17");
+        await Check("System UDP to the same group", shouldNotify: false, protocol: "17", shouldReport: true);
         await Check("System ICMPv6 to a unicast address", shouldNotify: true, destination: "fe80::2");
         await Check("System ICMPv6 to another multicast group", shouldNotify: true, destination: "ff02::1:3");
         await Check("Non-link-local sender", shouldNotify: true, source: "2001:db8::1");
-        await Check("Outbound event with the same local and remote addresses", shouldNotify: true,
-            direction: "%%14593", source: "ff02::1", destination: "fe80::1");
+        await Check("Outbound event with the same local and remote addresses", shouldNotify: false,
+            direction: "%%14593", source: "ff02::1", destination: "fe80::1", shouldReport: true);
         await Check("Existing outbound multicast suppression", shouldNotify: false, direction: "%%14593");
         await Check("Ordinary blocked outbound application", shouldNotify: true,
             app: @"C:\Fixture\app.exe", protocol: "6", direction: "%%14593", destination: "2001:db8::2", pid: "0");
 
-        // Issue #238: Block on a System popup must create a rule, and that rule must stop the popup.
+        // Issue #238: a generic System block goes to the history and the debug log, without a popup.
         Assert(FirewallActionsService.BlocksSystem("System", "Block (Outgoing)") && !FirewallActionsService.BlocksSystem("System", "Allow (Outgoing)") &&
             !FirewallActionsService.BlocksSystem(@"C:\Fixture\System", "Block (Outgoing)"), "Only Block on the literal System skips the file check.");
-        await Check("Outgoing System connection", true, protocol: "6", direction: "%%14593", destination: "2001:db8::2");
+        await Check("Outgoing System connection", false, protocol: "6", direction: "%%14593", destination: "2001:db8::2",
+            destPort: "445", filterOrigin: "Fixture origin", interfaceIndex: "7", filterId: "42", shouldReport: true);
+        Assert(log.Any(message => new[] { "Outgoing", "protocol: 6", "local: fe80::1:0", "remote: 2001:db8::2:445", "PID: 0x4",
+            "'Fixture origin'", "filter ID: 42", "interface index: 7" }.All(message.Contains)),
+            "The debug log must describe the System block.");
         await Check("Outgoing System connection after Block", false, protocol: "6", direction: "%%14593", destination: "2001:db8::2",
             rule: new()
             {

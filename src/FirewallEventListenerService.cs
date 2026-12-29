@@ -462,6 +462,19 @@ namespace MinimalFirewall
                     return;
                 }
 
+                // Issue #238: System is the Windows kernel, so a generic System block needs no decision.
+                // Keep it in the history and the debug log. Incoming ICMPv6 has its own scoped alert.
+                if (PathResolver.IsSystemApplication(appPath) && serviceName.Length == 0 &&
+                    !SystemIcmpv6Rule.AppliesTo(pendingContext))
+                {
+                    _logAction($"[EventListener] System block recorded without a popup: {direction}, " +
+                        $"protocol: {protocol}, local: {localAddress}:{localPort}, remote: {remoteAddress}:{remotePort}, " +
+                        $"PID: {pidStr}, rule status: {existingRuleStatus}, filter origin: '{pendingContext.FilterOrigin}', " +
+                        $"filter ID: {filterId}, layer ID: {primaryLayerId}, interface index: {pendingContext.InterfaceIndex}.");
+                    BlockedConnectionReported?.Invoke(pendingContext);
+                    return;
+                }
+
                 // Another service can share the image path of a pending alert. Keep
                 // its outbound block actionable from history without queuing another popup.
                 if (ownedNotification == null)
