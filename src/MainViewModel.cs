@@ -28,6 +28,7 @@ namespace MinimalFirewall
         private readonly UserActivityLogger _activityLogger;
         private readonly FirewallActionsService _actionsService;
         private readonly FirewallSnapshotService _snapshotService;
+        private readonly SemaphoreSlim _auditScanGate = new(1);
 
         private readonly ConcurrentDictionary<uint, (string Name, string Path, string ServiceName)> _processCache = new();
 
@@ -82,6 +83,7 @@ namespace MinimalFirewall
 
             _firewallSentryService.RuleSetChanged += OnRuleSetChanged;
             _eventListenerService.PendingConnectionDetected += OnPendingConnectionDetected;
+            _eventListenerService.BlockedConnectionReported += OnBlockedConnectionReported;
 
             _backgroundTaskService.StatusChanged += OnBackgroundStatusChanged;
 
@@ -92,7 +94,7 @@ namespace MinimalFirewall
             _dnsRefreshTimer = new System.Threading.Timer(async _ => await SafeRunDnsRefreshAsync(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(dnsInterval));
         }
 
-        public static bool IsLockedDown => FirewallRuleService.GetDefaultOutboundAction() == NetFwTypeLib.NET_FW_ACTION_.NET_FW_ACTION_BLOCK;
+        public static bool IsLockedDown => FirewallRuleService.IsLockdownEnabled();
 
 
         public void ClearRulesCache()
@@ -103,7 +105,7 @@ namespace MinimalFirewall
         public void ClearRulesData()
         {
             ClearRulesCache();
-            AllAggregatedRules.Clear();
+            AllAggregatedRules = [];
             ApplicationRules = [];
             VirtualRulesData.Clear();
             RulesListUpdated?.Invoke();
@@ -112,15 +114,16 @@ namespace MinimalFirewall
         public async Task RefreshRulesDataAsync(
             CancellationToken token,
             IProgress<int>? progress = null)
-                {
-                    ApplicationRules =
-                        await _dataService.GetAllFirewallRulesAsync(token);
+        {
+            var applicationRules = await _dataService.GetAllFirewallRulesAsync(token);
+            token.ThrowIfCancellationRequested();
 
-                    token.ThrowIfCancellationRequested();
+            var aggregatedRules = await _dataService.GetAggregatedRulesAsync(token, progress, applicationRules);
+            token.ThrowIfCancellationRequested();
 
-                    AllAggregatedRules =
-                        await _dataService.GetAggregatedRulesAsync(token, progress);
-                }
+            ApplicationRules = applicationRules;
+            AllAggregatedRules = aggregatedRules;
+        }
 
         public async Task RefreshLiveConnectionsAsync(CancellationToken token, IProgress<int>? progress = null)
         {
@@ -278,7 +281,7 @@ namespace MinimalFirewall
                 var firewallRules = await _dataService.GetAllFirewallRulesAsync(CancellationToken.None);
 
                 // Find all rules containing our hidden domain tag
-                var domainRules = firewallRules.Where(r => r.Description != null && r.Description.Contains("[MFW-Domain:")).ToList();
+                var domainRules = firewallRules.Where(r => r.HasDomainTag).ToList();
 
                 if (domainRules.Count == 0) return;
 
@@ -399,7 +402,9 @@ namespace MinimalFirewall
 
         public void AddPendingConnection(PendingConnectionViewModel pending)
         {
-            bool alreadyPending = PendingConnections.Any(p => p.AppPath.Equals(pending.AppPath, StringComparison.OrdinalIgnoreCase));
+            bool alreadyPending = PendingConnections.Any(p =>
+                p.AppPath.Equals(pending.AppPath, StringComparison.OrdinalIgnoreCase) &&
+                p.Direction.Equals(pending.Direction, StringComparison.OrdinalIgnoreCase));
             if (!alreadyPending)
             {
                 PendingConnections.Add(pending);
@@ -419,44 +424,8 @@ namespace MinimalFirewall
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing: {decision} {pending.FileName}"));
             PendingConnections.Remove(pending);
 
-            // A scoped System rule must not appear as a blanket program rule.
-            if (!systemIcmp && (decision == "Allow" || decision == "Block"))
-            {
-                string action = $"{decision} ({pending.Direction})";
-                FirewallActionsService.ParseActionString(action, out Actions parsedAction, out Directions parsedDirection);
-
-                // Force svchost rules without services to be granular
-                if (pending.FileName.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
-                {
-                    var granularRule = new AdvancedRuleViewModel
-                    {
-                        Name = $"MFW - svchost.exe ({pending.ServiceName}) - {pending.RemoteAddress}:{pending.RemotePort}",
-                        Description = $"Granular {decision} rule for svchost.exe to prevent blanket OS breakage.",
-                        IsEnabled = true,
-                        Grouping = MFWConstants.MainRuleGroup,
-                        Status = decision,
-                        Direction = parsedDirection,
-                        Protocol = int.TryParse(pending.Protocol, out int proto) ? proto : 256,
-                        ApplicationName = pending.AppPath,
-                        ServiceName = string.IsNullOrEmpty(pending.ServiceName) ? "*" : pending.ServiceName,
-                        RemotePorts = string.IsNullOrEmpty(pending.RemotePort) ? "*" : pending.RemotePort,
-                        RemoteAddresses = string.IsNullOrEmpty(pending.RemoteAddress) ? "*" : pending.RemoteAddress,
-                        LocalPorts = "*",
-                        LocalAddresses = "*",
-                        Profiles = "All",
-                        Type = RuleType.Advanced,
-                        InterfaceTypes = "All"
-                    };
-                    CreateAdvancedRule(granularRule, "All", "");
-                    return; // Exit early so we dont' make blanket rule
-                }
-
-                var newAggregatedRule = CreateStandardProgramRule(pending.FileName, pending.AppPath, parsedDirection, parsedAction);
-                AddRuleAndRefresh(newAggregatedRule);
-            }
-
             // Closing a matching popup must not enqueue a second, app-wide Ignore.
-            DashboardActionProcessed?.Invoke(pending, systemIcmp);
+            DashboardActionProcessed?.Invoke(pending, systemIcmp || pending.IsServiceHost);
         }
 
         public bool ToggleLockdownMode()
@@ -493,31 +462,47 @@ namespace MinimalFirewall
             bool systemIcmp = SystemIcmpv6Rule.AppliesTo(pending);
             if (!systemIcmp)
             {
-                _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, duration);
+                _eventListenerService.SnoozeNotificationsForApp(pending.AppPath, pending.IsServiceHost ? TimeSpan.FromSeconds(5) : duration);
                 _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
             }
 
             var payload = new ProcessPendingConnectionPayload { PendingConnection = pending, Decision = decision, Duration = duration };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ProcessPendingConnection, payload, $"Processing Temp: {pending.FileName}"));
             PendingConnections.Remove(pending);
-            DashboardActionProcessed?.Invoke(pending, systemIcmp);
+            DashboardActionProcessed?.Invoke(pending, systemIcmp || pending.IsServiceHost);
         }
 
         public async Task ScanForSystemChangesAsync(CancellationToken token, IProgress<int>? progress = null)
         {
-            var incrementalChanges = await Task.Run(() => _firewallSentryService.CheckForChanges(progress, token), token);
-            if (token.IsCancellationRequested)
+            await _auditScanGate.WaitAsync(token);
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                await ProcessSystemChangesAsync(progress);
+            }
+            finally
+            {
+                _auditScanGate.Release();
+            }
+        }
+
+        private async Task ProcessSystemChangesAsync(IProgress<int>? progress)
+        {
+            // Once a scan consumes queued changes, finish processing them even if the view closes.
+            var (incrementalChanges, isBaseline, snapshot) = await Task.Run(() =>
+            {
+                var (changes, baseline) = _firewallSentryService.CheckForChanges(progress);
+                (HashSet<string> Names, bool Exists, bool Read)? snapshot =
+                    changes.Count == 0 ? null : _snapshotService.LoadSnapshot();
+                return (changes, baseline, snapshot);
+            });
+            if (snapshot == null)
             {
                 return;
             }
 
-            if (incrementalChanges.Count == 0)
-            {
-                return; // Nothing to update
-            }
-
-            var knownState = _snapshotService.LoadSnapshot();
-            bool isFirstInitialization = knownState.Count == 0 && !_snapshotService.SnapshotExists();
+            var (knownState, snapshotExists, snapshotRead) = snapshot.Value;
+            bool isFirstInitialization = !snapshotExists;
 
             foreach (var change in incrementalChanges)
             {
@@ -591,15 +576,19 @@ namespace MinimalFirewall
                 }
             }
 
-            // Update ui list
+            // The grid can be cleared on tray hide or tab unload while a batch is being read.
+            // Apply deltas to the persisted baseline rather than rebuilding it from the grid.
+            var currentRuleNames = isBaseline ? new HashSet<string>() : new HashSet<string>(knownState);
             foreach (var change in incrementalChanges)
             {
                 if (change.Type == ChangeType.Deleted)
                 {
+                    currentRuleNames.Remove(change.Name);
                     SystemChanges.RemoveAll(c => c.Name == change.Name);
                 }
                 else
                 {
+                    currentRuleNames.Add(change.Name);
                     // Preserve previous Intervention state if it's a modification
                     if (change.Type == ChangeType.Modified)
                     {
@@ -616,18 +605,28 @@ namespace MinimalFirewall
                 }
             }
 
-            var currentRuleNames = SystemChanges.Select(c => c.Name).ToList();
-            _snapshotService.SaveSnapshot(currentRuleNames);
+            if (!snapshotRead || !knownState.SetEquals(currentRuleNames))
+            {
+                await Task.Run(() => _snapshotService.SaveSnapshot(currentRuleNames));
+            }
 
             SystemChangesUpdated?.Invoke();
         }
 
         public async Task RebuildBaselineAsync()
         {
-            _snapshotService.DeleteSnapshot();
-            _firewallSentryService.ResetBaseline();
-            SystemChanges.Clear();
-            await ScanForSystemChangesAsync(CancellationToken.None);
+            await _auditScanGate.WaitAsync();
+            try
+            {
+                await Task.Run(_snapshotService.DeleteSnapshot);
+                _firewallSentryService.ResetBaseline();
+                SystemChanges.Clear();
+                await ProcessSystemChangesAsync(null);
+            }
+            finally
+            {
+                _auditScanGate.Release();
+            }
         }
 
         public void EnableForeignRule(FirewallRuleChange change)
@@ -670,7 +669,7 @@ namespace MinimalFirewall
         public void ApplyRuleChange(AggregatedRuleViewModel item, string action)
         {
             var firstRule = item.UnderlyingRules.FirstOrDefault();
-            if (firstRule == null)
+            if (firstRule == null || firstRule.HasDomainTag)
             {
                 return;
             }
@@ -682,7 +681,12 @@ namespace MinimalFirewall
                     _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, appPayload, $"Applying: {action} to {item.Name}"));
                     break;
                 case RuleType.Service:
-                    var servicePayload = new ApplyServiceRulePayload { ServiceName = firstRule.ServiceName, Action = action };
+                    var servicePayload = new ApplyServiceRulePayload
+                    {
+                        ServiceName = firstRule.ServiceName,
+                        AppPath = firstRule.ApplicationName,
+                        Action = action
+                    };
                     _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyServiceRule, servicePayload, $"Applying: {action} to Service {item.Name}"));
                     break;
                 case RuleType.UWP:
@@ -763,32 +767,6 @@ namespace MinimalFirewall
             };
         }
 
-        private static AggregatedRuleViewModel CreateStandardProgramRule(string name, string appPath, Directions direction, Actions action)
-        {
-            // MFW prefix to prevent Windows from deleting the rule.
-            string safeName = name.StartsWith("MFW - ", StringComparison.OrdinalIgnoreCase) ? name : $"MFW - {name}";
-
-            return new AggregatedRuleViewModel
-            {
-                Name = safeName,
-                ApplicationName = appPath,
-                InboundStatus = direction.HasFlag(Directions.Incoming) ? action.ToString() : "N/A",
-                OutboundStatus = direction.HasFlag(Directions.Outgoing) ? action.ToString() : "N/A",
-                Type = RuleType.Program,
-                IsEnabled = true,
-                Grouping = MFWConstants.MainRuleGroup,
-                Profiles = "All",
-                ProtocolName = "Any",
-                LocalPorts = "Any",
-                RemotePorts = "Any",
-                LocalAddresses = "Any",
-                RemoteAddresses = "Any",
-                InterfaceTypes = "All",
-                Description = "N/A",
-                ServiceName = "N/A"
-            };
-        }
-
         public void CreateAdvancedRule(AdvancedRuleViewModel vm, string interfaceTypes, string icmpTypesAndCodes)
         {
             var payload = new CreateAdvancedRulePayload { ViewModel = vm, InterfaceTypes = interfaceTypes, IcmpTypesAndCodes = icmpTypesAndCodes };
@@ -804,11 +782,6 @@ namespace MinimalFirewall
             {
                 _eventListenerService.SnoozeNotificationsForApp(appPath, TimeSpan.FromSeconds(5));
             }
-
-            FirewallActionsService.ParseActionString(action, out Actions parsedAction, out Directions parsedDirection);
-
-            var newAggregatedRule = CreateStandardProgramRule(Path.GetFileName(appPath), appPath, parsedDirection, parsedAction);
-            AddRuleAndRefresh(newAggregatedRule);
 
             var payload = new ApplyApplicationRulePayload { AppPaths = [appPath], Action = action };
             _backgroundTaskService.EnqueueTask(new FirewallTask(FirewallTaskType.ApplyApplicationRule, payload, $"Applying {action} to {Path.GetFileName(appPath)}"));
@@ -831,7 +804,19 @@ namespace MinimalFirewall
             catch (ObjectDisposedException) { } // timer disposed during shutdown
         }
 
-        private async void DebouncedSentryRefresh(object? state)
+        private void DebouncedSentryRefresh(object? state)
+        {
+            if (_uiContext != null)
+            {
+                _uiContext.Post(async _ => await RunSentryRefreshAsync(), null);
+            }
+            else
+            {
+                _ = RunSentryRefreshAsync();
+            }
+        }
+
+        private async Task RunSentryRefreshAsync()
         {
             try
             {
@@ -844,7 +829,13 @@ namespace MinimalFirewall
             }
         }
 
-        private void OnPendingConnectionDetected(PendingConnectionViewModel pending)
+        private void OnPendingConnectionDetected(PendingConnectionViewModel pending) =>
+            ReportBlockedConnection(pending, prompt: true);
+
+        private void OnBlockedConnectionReported(PendingConnectionViewModel pending) =>
+            ReportBlockedConnection(pending, prompt: false);
+
+        private void ReportBlockedConnection(PendingConnectionViewModel pending, bool prompt)
         {
             void ProcessDetection()
             {
@@ -854,14 +845,17 @@ namespace MinimalFirewall
                         right ?? string.Empty,
                         StringComparison.OrdinalIgnoreCase);
 
-                // Session history for each distinct application, direction, protocol, service, and remote endpoint.
+                // Keep different blocking filters visible even for the same remote endpoint.
                 bool alreadyReported = ReportedBlockedAttempts.Any(attempt =>
                     Same(attempt.Protocol, pending.Protocol) &&
                     Same(attempt.ServiceName, pending.ServiceName) &&
                     Same(attempt.AppPath, pending.AppPath) &&
                     Same(attempt.Direction, pending.Direction) &&
                     Same(attempt.RemoteAddress, pending.RemoteAddress) &&
-                    Same(attempt.RemotePort, pending.RemotePort));
+                    Same(attempt.RemotePort, pending.RemotePort) &&
+                    Same(attempt.InterfaceIndex, pending.InterfaceIndex) &&
+                    Same(attempt.FilterOrigin, pending.FilterOrigin) &&
+                    (!string.IsNullOrEmpty(pending.FilterOrigin) || Same(attempt.FilterId, pending.FilterId)));
 
                 if (!alreadyReported)
                 {
@@ -872,6 +866,9 @@ namespace MinimalFirewall
 
                     ReportedBlockedAttempts.Add(pending);
                 }
+
+                if (!prompt)
+                    return;
 
                 if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
                 {
@@ -1089,6 +1086,7 @@ namespace MinimalFirewall
             // Unsubscribe before disposing the timer
             _firewallSentryService.RuleSetChanged -= OnRuleSetChanged;
             _eventListenerService.PendingConnectionDetected -= OnPendingConnectionDetected;
+            _eventListenerService.BlockedConnectionReported -= OnBlockedConnectionReported;
             _backgroundTaskService.StatusChanged -= OnBackgroundStatusChanged;
             _sentryRefreshDebounceTimer?.Dispose();
             _dnsRefreshTimer?.Dispose();
