@@ -84,6 +84,14 @@ namespace MinimalFirewall.TypedObjects
                 return false;
             }
 
+            // Enum.TryParse also accepts numbers. Try a single numeric port first
+            // so low ports such as DNS (53) and HTTP (80) are not treated as keywords.
+            if (ushort.TryParse(rangeString, out var port))
+            {
+                range = new PortRange(port);
+                return true;
+            }
+
             if (Enum.TryParse<SpecificLocalPort>(rangeString, true, out var sp))
             {
                 range = new PortRange(sp);
@@ -100,11 +108,6 @@ namespace MinimalFirewall.TypedObjects
             }
 
             var parts = rangeString.Split('-');
-            if (parts.Length == 1 && ushort.TryParse(parts[0], out var port))
-            {
-                range = new PortRange(port);
-                return true;
-            }
             if (parts.Length == 2 && ushort.TryParse(parts[0], out var begin) && ushort.TryParse(parts[1], out var end))
             {
                 range = new PortRange(begin, end);
@@ -113,6 +116,9 @@ namespace MinimalFirewall.TypedObjects
 
             return false;
         }
+
+        internal bool Contains(ushort port) =>
+            !_specificLocalPort.HasValue && port >= Begin && port <= End;
 
         public bool Equals(PortRange? other)
         {
@@ -231,7 +237,7 @@ namespace MinimalFirewall.TypedObjects
             if (cidrParts.Length == 2 && IPAddress.TryParse(cidrParts[0], out var baseAddress) && int.TryParse(cidrParts[1], out var maskLen))
             {
                 var baseAdrBytes = baseAddress.GetAddressBytes();
-                if (baseAdrBytes.Length * 8 < maskLen)
+                if (maskLen < 0 || maskLen > baseAdrBytes.Length * 8)
                 {
                     return false;
                 }
@@ -246,6 +252,11 @@ namespace MinimalFirewall.TypedObjects
             var rangeParts = ipRangeString.Split('-');
             if (rangeParts.Length == 2 && IPAddress.TryParse(rangeParts[0], out var begin) && IPAddress.TryParse(rangeParts[1], out var end))
             {
+                if (begin.AddressFamily != end.AddressFamily ||
+                    !Internal.Bits.GtECore(end.GetAddressBytes(), begin.GetAddressBytes()))
+                {
+                    return false;
+                }
                 range = new IPAddressRange(begin, end);
                 return true;
             }

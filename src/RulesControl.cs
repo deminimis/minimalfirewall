@@ -9,7 +9,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Linq;
-using System.Diagnostics;
 using System.IO;
 using System;
 using System.Drawing;
@@ -628,6 +627,11 @@ namespace MinimalFirewall
             string? appPath = rule.ApplicationName;
             openFileLocationToolStripMenuItem.Enabled = !string.IsNullOrEmpty(appPath) && (File.Exists(appPath) || appPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) || appPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase));
 
+            // These shortcuts apply to the whole target. Use Edit Rule for a domain rule's action.
+            bool canApplyTargetAction = !GetSelectedRules().Any(r => r.HasDomainTag);
+            allowToolStripMenuItem.Enabled = canApplyTargetAction;
+            blockToolStripMenuItem.Enabled = canApplyTargetAction;
+
             var firstUnderlyingRule = rule.UnderlyingRules.FirstOrDefault();
             bool isEditableType = rule.Type == RuleType.Program || rule.Type == RuleType.Service || rule.Type == RuleType.Advanced;
 
@@ -797,7 +801,7 @@ namespace MinimalFirewall
                     if (!string.IsNullOrEmpty(appPath) && (File.Exists(appPath) || appPath.Contains("WindowsApps", StringComparison.OrdinalIgnoreCase) || appPath.Contains("SystemApps", StringComparison.OrdinalIgnoreCase)))
                     {
                         string safePath = appPath.Trim('\"');
-                        Process.Start("explorer.exe", $"/select, \"{safePath}\"");
+                        ProcessHelper.ShowInExplorer(safePath);
                     }
                     else
                     {

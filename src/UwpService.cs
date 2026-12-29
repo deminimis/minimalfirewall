@@ -43,13 +43,18 @@ namespace MinimalFirewall
                     // Query Windows directly
                     var processInfo = new ProcessStartInfo
                     {
-                        FileName = "powershell.exe",
-                        Arguments = "-NoProfile -Command \"@(Get-AppxPackage -ErrorAction SilentlyContinue | Select-Object Name, PackageFamilyName, Publisher) | ConvertTo-Json -Compress\"",
+                        FileName = ProcessHelper.WindowsPowerShellPath,
+                        WorkingDirectory = Environment.SystemDirectory,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,
                         UseShellExecute = false,
                         CreateNoWindow = true
                     };
+                    processInfo.ArgumentList.Add("-NoProfile");
+                    processInfo.ArgumentList.Add("-NonInteractive");
+                    processInfo.ArgumentList.Add("-Command");
+                    processInfo.ArgumentList.Add(ProcessHelper.UseBuiltInPowerShellModules +
+                        "@(Get-AppxPackage -ErrorAction SilentlyContinue | Select-Object Name, PackageFamilyName, Publisher) | ConvertTo-Json -Compress");
 
                     using var process = Process.Start(processInfo);
                     if (process != null)
