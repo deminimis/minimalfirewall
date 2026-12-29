@@ -584,7 +584,7 @@ namespace MinimalFirewall
 
                 try
                 {
-                    Process.Start("explorer.exe", $"/select, \"{pending.AppPath}\"");
+                    ProcessHelper.ShowInExplorer(pending.AppPath);
                 }
                 catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
                 {
@@ -630,16 +630,24 @@ namespace MinimalFirewall
         {
             if (GetSelectedPendingConnection() is { } pending)
             {
-                string filterId = string.IsNullOrEmpty(pending.FilterId) ? "N/A" : pending.FilterId;
-                string layerId = string.IsNullOrEmpty(pending.LayerId) ? "N/A" : pending.LayerId;
+                static string DisplayValue(string value) => string.IsNullOrEmpty(value) ? "N/A" : value;
 
                 string message = $"Application: {pending.FileName}\n" +
                                  $"Direction: {pending.Direction}\n" +
                                  $"Remote: {pending.RemoteAddress}:{pending.RemotePort}\n\n" +
-                                 $"Blocking Filter ID: {filterId}\n" +
-                                 $"Blocking Layer ID: {layerId}\n\n" +
-                                 "You can use these IDs to search within the advanced 'Windows Defender Firewall' console (wf.msc) or with PowerShell's " +
-                                 "Get-NetFirewallRule / Get-NetFirewallFilter commands to find the specific rule/filter.";
+                                 $"Filter origin: {DisplayValue(pending.FilterOrigin)}\n" +
+                                 $"Interface index: {DisplayValue(pending.InterfaceIndex)}\n" +
+                                 $"Filter runtime ID: {DisplayValue(pending.FilterId)}\n" +
+                                 $"Layer runtime ID: {DisplayValue(pending.LayerId)}\n\n" +
+                                 "If the filter origin is a rule ID, look it up with Get-NetFirewallRule " +
+                                 "-PolicyStore ActiveStore -Name '<filter origin>'. If it is unavailable, " +
+                                 "look for the runtime ID in the output of netsh wfp show filters.";
+
+                if (pending.CanCreateServiceHostDestinationRule)
+                {
+                    message += "\n\nIf a service rule doesn't cover this download, select the attempt in " +
+                               "Applications → Reported blocked attempts and choose Create destination rule.";
+                }
 
                 Messenger.MessageBox(message, "Blocking Rule Information", MessageBoxButtons.OK, DarkModeForms.MsgIcon.Info);
             }

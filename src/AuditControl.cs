@@ -29,6 +29,7 @@ namespace MinimalFirewall
         private Font _cachedBoldFont = null!;
         private readonly SolidBrush _cachedOverlayBrush;
         private readonly System.Windows.Forms.Timer _searchDebounceTimer;
+        private int _searchVersion;
 
         public AuditControl()
         {
@@ -105,7 +106,10 @@ namespace MinimalFirewall
                 Invoke(new Action(OnSystemChangesUpdated));
                 return;
             }
-            ApplySearchFilter();
+            if (Visible)
+            {
+                ApplySearchFilter();
+            }
         }
 
         private void OnStatusTextChanged(string text)
@@ -147,11 +151,10 @@ namespace MinimalFirewall
             }
 
             string searchText = auditSearchTextBox.Text;
+            int version = ++_searchVersion;
 
             try
             {
-                _bindingSource.RaiseListChangedEvents = false;
-
                 List<FirewallRuleChange> changesCopy = [.. _viewModel.SystemChanges];
 
                 var filteredChanges = await Task.Run(() =>
@@ -164,11 +167,12 @@ namespace MinimalFirewall
                           (c.Publisher != null && c.Publisher.Contains(searchText, StringComparison.OrdinalIgnoreCase)))];
                 });
 
-                if (IsDisposed)
+                if (IsDisposed || version != _searchVersion)
                 {
                     return;
                 }
 
+                _bindingSource.RaiseListChangedEvents = false;
                 SortableBindingList<FirewallRuleChange> bindableList = [.. filteredChanges];
 
                 int sortColIndex = _appSettings.AuditSortColumn;
@@ -349,7 +353,7 @@ namespace MinimalFirewall
 
             try
             {
-                Process.Start("explorer.exe", $"/select, \"{appPath}\"");
+                ProcessHelper.ShowInExplorer(appPath);
             }
             catch (Exception ex) when (ex is Win32Exception or FileNotFoundException)
             {
