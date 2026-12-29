@@ -255,8 +255,8 @@ internal static class ConnectionEventChecks
                 await Check("Same pair after " + decision, false, source: peer, destination: local, rule: rule, destPort: "128");
                 await Check("Different peer", true, source: "2001:db8::3", destination: local, rule: rule);
                 await Check("Different local address", true, source: peer, destination: "2001:db8::4", rule: rule);
-                await Check("Other protocol", true, source: peer, destination: local, protocol: "17", rule: rule);
-                await Check("Reverse direction", true, direction: "%%14593", source: local, destination: peer, rule: rule);
+                await Check("Other protocol", false, source: peer, destination: local, protocol: "17", rule: rule, shouldReport: true);
+                await Check("Reverse direction", false, direction: "%%14593", source: local, destination: peer, rule: rule, shouldReport: true);
                 if (temporary)
                 {
                     temporaryRules.Remove(rule.Name);
