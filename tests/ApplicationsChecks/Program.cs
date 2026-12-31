@@ -27,6 +27,7 @@ internal static class Program
             ColumnChecks.Run();
             return;
         }
+        RuleWatcherChecks.Run();
         PopupChecks.Run();
         ColumnChecks.Run();
 
