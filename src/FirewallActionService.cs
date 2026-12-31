@@ -1182,6 +1182,12 @@ namespace MinimalFirewall
         public void ProcessPendingConnection(PendingConnectionViewModel pending, string decision, TimeSpan duration = default, bool trustPublisher = false)
         {
             if (pending == null) return;
+            if (pending.WslReply != null)
+            {
+                pending.WslReply(decision, duration);
+                if (decision == "Ignore") eventListenerService.IgnoreNotificationsForApp(pending.AppPath, duration);
+                return;
+            }
             activityLogger.LogDebug($"Processing Pending Connection for '{pending.AppPath}'. Decision: {decision}, Duration: {duration}, Trust Publisher: {trustPublisher}");
             if (decision != "Ignore" && SystemIcmpv6Rule.AppliesTo(pending))
             {

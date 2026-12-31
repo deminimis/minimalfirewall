@@ -88,6 +88,35 @@ worker.Dispose();
 Expect(!await applyMatch(payload).WaitAsync(TimeSpan.FromSeconds(5)),
     "A wildcard rejected by the queue must report failure to the caller.");
 
+// WSL connections are answered one by one, so a wildcard's limits must be checked against each connection.
+PendingConnectionViewModel Connection(string port, string address = "203.0.113.7", string protocol = "6", string app = @"C:\Linux\bin\curl") =>
+    new() { AppPath = app, Direction = "Outgoing", Protocol = protocol, RemotePort = port, RemoteAddress = address };
+var outboundDirectory = Directory.CreateTempSubdirectory("mfw-wildcard-outbound-");
+try
+{
+    var open = typeof(WildcardRuleService).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, [typeof(string)])!;
+    using var rules = (WildcardRuleService)open.Invoke([Path.Combine(outboundDirectory.FullName, "wildcard_rules.json")]);
+    WildcardRule Rule(string action, string ports = "*", string addresses = "*", int proto = 256, string exe = "curl", string localPorts = "*") =>
+        new() { FolderPath = @"C:\Linux\b*", ExeName = exe, Action = action, RemotePorts = ports, RemoteAddresses = addresses, Protocol = proto, LocalPorts = localPorts };
+    rules.AddRule(Rule("Block (Inbound)"));
+    rules.AddRule(Rule("Allow (Outbound)", localPorts: "5000"));
+    Expect(rules.MatchOutbound(Connection("443")) == null, "Inbound-only rules and limits that cannot be checked must not answer an outbound connection.");
+    rules.AddRule(Rule("Allow (Outbound)", "443,8000-8100", "203.0.113.0/24", 6));
+    Expect(rules.MatchOutbound(Connection("443"))?.Action == "Allow (Outbound)", "A covered connection must match.");
+    Expect(rules.MatchOutbound(Connection("8050")) != null, "A port range must match.");
+    Expect(rules.MatchOutbound(Connection("22")) == null, "Another port must not match.");
+    Expect(rules.MatchOutbound(Connection("443", "198.51.100.1")) == null, "Another address must not match.");
+    Expect(rules.MatchOutbound(Connection("443", protocol: "17")) == null, "Another protocol must not match.");
+    Expect(rules.MatchOutbound(Connection("443", app: @"C:\Linux\bin\wget")) == null, "Another program must not match.");
+    rules.AddRule(Rule("Block (All)"));
+    Expect(rules.MatchOutbound(Connection("22"))?.Action == "Block (All)", "A later rule must apply when an earlier rule does not cover the connection.");
+    Expect(rules.MatchOutbound(Connection("", "203.0.113.7", "icmp"))?.Action == "Block (All)", "A rule without limits must cover every protocol.");
+}
+finally
+{
+    outboundDirectory.Delete(recursive: true);
+}
+
 // Use an isolated config to check compatibility and expiry without touching the active firewall.
 var testDirectory = Directory.CreateTempSubdirectory("mfw-wildcard-checks-");
 try

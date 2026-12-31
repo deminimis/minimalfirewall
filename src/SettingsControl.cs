@@ -129,6 +129,7 @@ namespace MinimalFirewall
                 Row(showAppIconsSwitch),
                 Row(trafficMonitorSwitch),
                 Row(loggingSwitch),
+                Row(wslOpenSnitchSwitch),
                 Row(autoRefreshLabel1, autoRefreshTextBox, autoRefreshLabel2),
                 Row(label1, dnsRefreshNumericUpDown, themedLabel1));
 
@@ -295,6 +296,7 @@ namespace MinimalFirewall
             autoAllowWhitelistedPublishersCheck.CheckedChanged += new System.EventHandler(AutoAllowWhitelistedPublishersCheck_CheckedChanged);
             autoAllowSystemSignedAppsCheck.CheckedChanged += new System.EventHandler(AutoAllowSystemSignedAppsCheck_CheckedChanged);
             auditAlertsSwitch.CheckedChanged += new System.EventHandler(AuditAlertsSwitch_CheckedChanged);
+            wslOpenSnitchSwitch.CheckedChanged += (_, _) => _appSettings?.WslOpenSnitchEnabled = wslOpenSnitchSwitch.Checked;
             autoRefreshTextBox.Leave += new System.EventHandler(AutoRefreshTextBox_Leave);
 
             if (_appImageList != null && _appImageList.Images.ContainsKey("coffee.png"))
@@ -351,6 +353,7 @@ namespace MinimalFirewall
             autoAllowWhitelistedPublishersCheck.Checked = _appSettings.AutoAllowWhitelistedPublishers;
             autoAllowSystemSignedAppsCheck.Checked = _appSettings.AutoAllowSystemSignedApps;
             auditAlertsSwitch.Checked = _appSettings.AlertOnForeignRules;
+            wslOpenSnitchSwitch.Checked = _appSettings.WslOpenSnitchEnabled;
             managePublishersButton.Enabled = true;
             dnsRefreshNumericUpDown.Value = _appSettings.DnsRefreshIntervalMinutes > 0 ? _appSettings.DnsRefreshIntervalMinutes : 4;
             searchEngineComboBox.SelectedItem = searchEngineComboBox.Items.Contains(_appSettings.SearchEngine) ? _appSettings.SearchEngine : "Google";
@@ -381,6 +384,7 @@ namespace MinimalFirewall
             _appSettings.AutoAllowWhitelistedPublishers = autoAllowWhitelistedPublishersCheck.Checked;
             _appSettings.AutoAllowSystemSignedApps = autoAllowSystemSignedAppsCheck.Checked;
             _appSettings.AlertOnForeignRules = auditAlertsSwitch.Checked;
+            _appSettings.WslOpenSnitchEnabled = wslOpenSnitchSwitch.Checked;
 
             _activityLogger.IsEnabled = _appSettings.IsLoggingEnabled;
 

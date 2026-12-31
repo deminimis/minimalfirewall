@@ -97,6 +97,7 @@ namespace MinimalFirewall
             InitializeComponent();
             ApplyAppIdentity();
             RuleChange = rule;
+            ShowOrigin(rule.ApplicationName);
 
             
             ApplyThemeStyles(isDarkMode);
@@ -122,6 +123,7 @@ namespace MinimalFirewall
             InitializeComponent();
             ApplyAppIdentity();
             PendingConnection = pending;
+            ShowOrigin(pending.AppPath, pending.IsWsl);
 
             ApplyThemeStyles(isDarkMode);
 
@@ -149,10 +151,39 @@ namespace MinimalFirewall
             AcceptButton = ignoreButton;
 
             SetupTempAllowMenu();
-            if (!SystemIcmpv6Rule.AppliesTo(pending))
+            if (!SystemIcmpv6Rule.AppliesTo(pending) && !pending.IsWsl)
                 SetupAllowMenu();
             SetupIgnoreMenu();
+
+            if (pending.IsWsl)
+            {
+                // opensnitchd holds the connection until a decision; Windows publisher rules do not apply.
+                Text = "WSL Connection";
+                infoLabel.Text = $"WSL program waiting for a {pending.Direction} connection to {pending.RemoteAddress}:{pending.RemotePort}:";
+                trustPublisherCheckBox.Visible = false;
+            }
         }
+
+        // White text stays readable on each of these.
+        private static readonly Color[] DistroColors =
+        [
+            Color.FromArgb(0xB3, 0x47, 0x0C), Color.FromArgb(0x7A, 0x3E, 0x9D), Color.FromArgb(0x00, 0x70, 0x6B),
+            Color.FromArgb(0xA5, 0x26, 0x6F), Color.FromArgb(0x5C, 0x63, 0x00),
+        ];
+
+        // Where the program runs. A distro keeps its color; two distros can share one, so the name is always shown.
+        public static (string Text, Color Color) GetOrigin(string appPath, bool isWsl)
+        {
+            if (isWsl && WslOpenSnitchBridge.DistroOf(appPath) is string distro)
+                return ($"WSL 2 - {distro}", DistroColors[WslSetupStep.QueueNumber(distro) / 2 % DistroColors.Length]);
+            // Windows Firewall sees WSL 1 programs directly, by their path in the distro's folder.
+            if (appPath.Contains(@"\rootfs\", StringComparison.OrdinalIgnoreCase))
+                return ("WSL 1", Color.FromArgb(0x5D, 0x5D, 0x5D));
+            return ("Windows", Color.FromArgb(0x00, 0x5F, 0xB8));
+        }
+
+        private void ShowOrigin(string appPath, bool isWsl = false) =>
+            (originLabel.Text, originLabel.BackColor) = GetOrigin(appPath, isWsl);
 
         private void ShowDetails(System.Collections.Generic.IEnumerable<(string Label, string Value)> details)
         {

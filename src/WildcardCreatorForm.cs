@@ -223,7 +223,10 @@ namespace MinimalFirewall
 
         private void browseButton_Click(object sender, EventArgs e)
         {
-            using var dialog = new FolderBrowserDialog();
+            // Start in the folder shown, or its nearest existing parent (the distro for a WSL program).
+            string? folder = Environment.ExpandEnvironmentVariables(folderPathTextBox.Text);
+            while (!string.IsNullOrEmpty(folder) && !Directory.Exists(folder)) folder = Path.GetDirectoryName(folder);
+            using var dialog = new FolderBrowserDialog { InitialDirectory = folder ?? string.Empty };
             if (dialog.ShowDialog() == DialogResult.OK)
             {
                 folderPathTextBox.Text = dialog.SelectedPath;

@@ -104,6 +104,14 @@ Minimal Firewall offers a secure and integrated approach by managing the native 
 
    - Yes. Minimal Firewall is designed to be compatible with other security products. It does not install any kernel drivers or low-level services. It exclusively uses the official `NetFwTypeLib` COM library, which is the standard Microsoft API for managing the built-in Windows Firewall. This prevents the types of conflicts that can occur with firewalls that use their own filtering drivers.
 
+4. **Can I filter programs running inside WSL?**
+
+   - Windows Firewall cannot see processes inside a WSL 2 virtual machine, so allowing WSL allows every Linux program. Minimal Firewall can instead act as the user interface for [OpenSnitch](https://github.com/evilsocket/opensnitch) running in each WSL distro. Minimal Firewall does not install OpenSnitch, but guides you through each missing step; see the [setup guide](docs/wsl-opensnitch.md).
+
+     Then enable "Filter WSL programs (OpenSnitch)" in Settings. If a prerequisite is missing, Minimal Firewall says which one. Wildcard rules work too, with folders such as `\\wsl.localhost\Ubuntu\home\me\*`; their protocol, remote port and remote address limits are checked for each connection. While Lockdown Mode is on, a new Linux program that connects out appears in the normal popup and dashboard list, one at a time per distro (see the [limits](docs/wsl-opensnitch.md#limits)); while it is off, programs without a saved Block rule connect without a prompt; Allow and Block save an OpenSnitch rule in `/etc/opensnitchd/rules`. Nothing listens on a Windows port: the bridge talks to Minimal Firewall through `wsl.exe`. While the setting is on, the filtered distros stay running. When Minimal Firewall is closed, OpenSnitch applies its own `DefaultAction` (allow by default). Anyone with root inside the distro can stop OpenSnitch, so this is not a security boundary.
+
+     Every WSL 2 distro can be filtered. They share one network, so each needs its own OpenSnitch limited to its own programs; Minimal Firewall gives the command for it. A distro you choose not to filter connects without a prompt.
+
 ## Security by Default
 
 By leveraging the battle-tested Windows Defender Firewall, Minimal Firewall avoids reinventing the wheel. It uses documented Microsoft APIs to ensure stability and security.

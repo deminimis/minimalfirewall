@@ -36,6 +36,17 @@ internal static class PopupChecks
                 "The System decision must not offer to widen the address pair to the local subnet.");
             Capture(system, "notification-system-icmpv6.png", Path.Combine(Environment.CurrentDirectory, "artifacts", "applications"));
         }
+        foreach (string distro in new[] { "Debian", "Ubuntu" })
+        {
+            using var wsl = new NotifierForm(new PendingConnectionViewModel
+            {
+                AppPath = WslOpenSnitchBridge.ToWindowsPath(distro, distro == "Debian" ? "cups-browsed" : "/usr/bin/curl"), Direction = "Outgoing",
+                Protocol = "17", RemoteAddress = "192.0.2.53", RemotePort = "53", ProcessOwner = "uid 0", WslReply = (_, _) => { }
+            }, true);
+            wsl.Show();
+            ValidateLayout(wsl);
+            Capture(wsl, $"notification-wsl-{distro}.png", Path.Combine(Environment.CurrentDirectory, "artifacts", "applications"));
+        }
         foreach (bool dark in new[] { false, true })
         {
             using var real = new NotifierForm(sample, dark);

@@ -39,6 +39,10 @@ namespace MinimalFirewall
         private IconService _iconService = null!;
         private PublisherWhitelistService _whitelistService = null!;
         private BackgroundFirewallTaskService _backgroundTaskService = null!;
+        private WslBridges _wslBridges = null!;
+        private readonly HashSet<string> _wslSetupRetried = [];
+        private readonly Queue<(string Distro, WslSetupStep Step)> _wslSetupSteps = [];
+        private bool _wslSetupVisible;
         private MainViewModel _mainViewModel = null!;
         private readonly Queue<PendingConnectionViewModel> _popupQueue = [];
         private volatile bool _isPopupVisible = false;
@@ -181,8 +185,109 @@ namespace MinimalFirewall
                 _backgroundTaskService,
                 _appSettings);
             liveConnectionsControl1.Initialize(_mainViewModel.TrafficMonitorViewModel, _appSettings, _iconService, _backgroundTaskService, _actionsService);
+            liveConnectionsControl1.RefreshRequested += LiveConnectionsControl_RefreshRequested;
 
             settingsControl1.Initialize(_appSettings, _startupService, _whitelistService, _actionsService, _activityLogger, _mainViewModel, appImageList, "Version " + Assembly.GetExecutingAssembly().GetName()?.Version?.ToString(3));
+
+            _wslBridges = new WslBridges(msg => _activityLogger.LogDebug(msg));
+            _wslBridges.ConnectionAsked += _mainViewModel.AddWslPendingConnection;
+            _mainViewModel.WslBridges = _wslBridges;
+            // Deferred so a change made from the Rules tab finishes before the list is rebuilt.
+            _wslBridges.RulesChanged += () =>
+            {
+                if (IsHandleCreated && !IsDisposed) BeginInvoke(() =>
+                {
+                    _mainViewModel.RemoveUnansweredWslConnections();
+                    _mainViewModel.MergeWslRules();
+                    rulesControl1.ApplyRulesFilters();
+                    applicationsControl1.RefreshApplications();
+                });
+            };
+            _wslBridges.Failed += (distro, step) => SafeInvoke(() =>
+            {
+                _wslSetupSteps.Enqueue((distro, step));
+                // Several distros can fail at once: one dialog at a time.
+                if (!_wslSetupVisible) BeginInvoke(ShowWslSetupSteps);
+            });
+            _wslBridges.Connected += distro => SafeInvoke(() =>
+            {
+                if (!_wslSetupRetried.Remove(distro)) return;
+                BeginInvoke(() => MessageBox.Show(this, $"WSL filtering is active in {distro}. While Lockdown Mode is on, new Linux programs now ask before they connect.",
+                    "Filter WSL programs", MessageBoxButtons.OK, MessageBoxIcon.Information));
+            });
+            if (_appSettings.WslOpenSnitchEnabled) _wslBridges.Start(_appSettings.WslIgnoredDistros);
+        }
+
+        private void ShowWslSetupSteps()
+        {
+            if (_wslSetupVisible) return;
+            _wslSetupVisible = true;
+            try
+            {
+                while (_wslSetupSteps.TryDequeue(out var next))
+                {
+                    // Skip a step that was fixed or dismissed while another dialog was open.
+                    if (!_appSettings.WslOpenSnitchEnabled || _wslBridges.Find(next.Distro) is { IsRunning: true }) continue;
+                    ShowWslSetupStep(next.Distro, next.Step);
+                }
+            }
+            finally
+            {
+                _wslSetupVisible = false;
+            }
+        }
+
+        // Guides the user through one missing prerequisite at a time; nothing is installed without them.
+        private void ShowWslSetupStep(string distro, WslSetupStep step)
+        {
+            _wslSetupRetried.Remove(distro);
+            // The queue command is too long to read in a dialog; it is one click away instead.
+            bool collapse = step.Commands.Length > 300;
+            var page = new TaskDialogPage
+            {
+                Caption = "Filter WSL programs",
+                Heading = step.Problem,
+                Text = step.Commands.Length > 0 && !collapse ? $"{step.Instructions}\n\n{step.Commands}" : step.Instructions,
+                Footnote = distro.Length > 0 ? $"Programs in {distro} are not filtered until this is done." : "WSL programs are not filtered until this is done.",
+                Icon = TaskDialogIcon.Warning,
+                SizeToContent = true,
+                AllowCancel = true,
+            };
+            if (collapse) page.Expander = new TaskDialogExpander(step.Commands) { CollapsedButtonText = "Show command", ExpandedButtonText = "Hide command" };
+            if (step.Commands.Length > 0)
+            {
+                var copy = new TaskDialogButton(step.RunInWsl ? "Copy command and open WSL" : "Copy command") { AllowCloseDialog = false };
+                copy.Click += (_, _) =>
+                {
+                    try
+                    {
+                        Clipboard.SetText(step.Commands);
+                        if (step.RunInWsl) Process.Start(new ProcessStartInfo("wsl.exe", ["-d", distro, "--cd", "~"]) { UseShellExecute = true });
+                    }
+                    catch (Exception ex) when (ex is ExternalException or Win32Exception)
+                    {
+                        _activityLogger.LogException("WslSetup", ex);
+                    }
+                };
+                page.Buttons.Add(copy);
+            }
+            var retry = new TaskDialogButton("Check again");
+            page.Buttons.Add(retry);
+            var ignore = new TaskDialogButton($"Do not filter {distro}");
+            if (distro.Length > 0) page.Buttons.Add(ignore);
+            page.Buttons.Add(TaskDialogButton.Close);
+
+            var result = TaskDialog.ShowDialog(this, page);
+            if (result == ignore)
+            {
+                _appSettings.WslIgnoredDistros = [.. _appSettings.WslIgnoredDistros, distro];
+                _wslBridges.Remove(distro);
+            }
+            else if (result == retry)
+            {
+                _wslSetupRetried.Add(distro);
+                _wslBridges.Retry(_appSettings.WslIgnoredDistros);
+            }
         }
 
         private void OnQueueCountChanged(int count)
@@ -216,6 +321,7 @@ namespace MinimalFirewall
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= SystemEvents_UserPreferenceChanged;
 
             _appSettings?.PropertyChanged -= AppSettings_PropertyChanged;
+            _wslBridges?.Dispose();
 
             _cachedArrowPen?.Dispose();
             base.OnFormClosed(e);
@@ -677,6 +783,19 @@ namespace MinimalFirewall
             {
                 _mainViewModel?.UpdateDnsTimerInterval();
             }
+
+            if (e.PropertyName == nameof(AppSettings.WslOpenSnitchEnabled) && _wslBridges != null)
+            {
+                if (_appSettings.WslOpenSnitchEnabled)
+                {
+                    _appSettings.WslIgnoredDistros = [];
+                    _wslBridges.Start([]);
+                }
+                else
+                {
+                    _wslBridges.Stop();
+                }
+            }
         }
 
         private void OnPopupRequired(PendingConnectionViewModel pending)
@@ -852,6 +971,7 @@ namespace MinimalFirewall
                 {
                     if (_eventListenerService.ShouldIgnoreNotification(pending.AppPath))
                     {
+                        pending.WslReply?.Invoke("Ignore", default);
                         _mainViewModel.PendingConnections.Remove(pending);
                         _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                         continue;
@@ -949,19 +1069,22 @@ namespace MinimalFirewall
                 using var wildcardDialog = new WildcardCreatorForm(_wildcardRuleService, pending.AppPath, _appSettings);
                 if (wildcardDialog.ShowDialog(this) != DialogResult.OK)
                 {
+                    // opensnitchd holds the connection until it gets an answer.
+                    pending.WslReply?.Invoke("Ignore", default);
                     _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                     return;
                 }
 
                 var newRule = wildcardDialog.NewRule;
-                if (newRule.IsIgnore)
+                // A WSL question is answered by the saved wildcard, not by a rule for the whole program.
+                if (newRule.IsIgnore || pending.IsWsl)
                 {
                     if (!await _mainViewModel.CreateWildcardRuleAsync(pending, newRule))
                     {
                         _eventListenerService.ClearPendingNotification(pending.AppPath, pending.Direction);
                         if (!IsDisposed && !Disposing)
                         {
-                            MessageBox.Show(this, "Could not save the wildcard Ignore rule.", "Wildcard rule not applied",
+                            MessageBox.Show(this, "Could not save the wildcard rule.", "Wildcard rule not applied",
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         }
                     }
@@ -1322,14 +1445,15 @@ namespace MinimalFirewall
 
             _mainViewModel.ClearRulesData();
 
-            foreach (var pending in _mainViewModel.PendingConnections.ToList())
+            // opensnitchd still waits for the answer to a WSL question.
+            foreach (var pending in _mainViewModel.PendingConnections.Where(p => !p.IsWsl).ToList())
             {
                 _eventListenerService.ClearPendingNotification(
                     pending.AppPath,
                     pending.Direction);
+                _mainViewModel.PendingConnections.Remove(pending);
             }
 
-            _mainViewModel.PendingConnections.Clear();
             _mainViewModel.SystemChanges.Clear();
             auditControl1.ApplySearchFilter();
             groupsControl1.ClearGroups();
@@ -1507,11 +1631,12 @@ namespace MinimalFirewall
             });
         }
 
-        private void CompleteDataRefresh()
+        private void CompleteDataRefresh(bool updateUi = true)
         {
             var completion = _refreshCompletion;
             _refreshCompletion = null;
             completion?.SetResult();
+            if (!updateUi) return;
             SafeInvoke(() =>
             {
                 rescanButton.Text = "";
@@ -1563,7 +1688,8 @@ namespace MinimalFirewall
             }
         }
 
-        private async Task LoadLiveConnectionsAsync(StatusForm? statusFormInstance = null)
+        // showStatus = false is the silent rescan used by auto-refresh: no status window, no rescan button change.
+        private async Task LoadLiveConnectionsAsync(StatusForm? statusFormInstance = null, bool showStatus = true)
         {
             if (!_appSettings.IsTrafficMonitorEnabled)
             {
@@ -1584,14 +1710,14 @@ namespace MinimalFirewall
             {
                 _refreshCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 statusForm = statusFormInstance;
-                if (statusForm == null && Visible)
+                if (showStatus && statusForm == null && Visible)
                 {
                     statusForm = new StatusForm("Scanning live connections...", _appSettings);
                     statusForm.Show(this);
                 }
 
                 var progress = new Progress<int>(p => statusForm?.UpdateProgress(p));
-                UpdateUIForRefresh();
+                if (showStatus) UpdateUIForRefresh();
 
                 await _mainViewModel.RefreshLiveConnectionsAsync(token, progress);
                 liveConnectionsControl1.UpdateLiveConnectionsView();
@@ -1605,7 +1731,24 @@ namespace MinimalFirewall
                 {
                     statusForm.Close();
                 }
-                CompleteDataRefresh();
+                CompleteDataRefresh(updateUi: showStatus);
+            }
+        }
+
+        private async void LiveConnectionsControl_RefreshRequested()
+        {
+            if (mainTabControl.SelectedTab != liveConnectionsTabPage)
+            {
+                return;
+            }
+
+            try
+            {
+                await LoadLiveConnectionsAsync(showStatus: false);
+            }
+            catch (Exception ex)
+            {
+                _activityLogger.LogException("Live connections refresh", ex);
             }
         }
         #endregion

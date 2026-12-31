@@ -708,10 +708,13 @@ public sealed class ApplicationsControl : UserControl
         _selectedFileExists = entry != null && File.Exists(entry.AppPath);
     }
 
+    private static bool IsWsl(ApplicationEntry entry) => entry.Attempts.Any(a => a.IsWsl) || entry.Rules.Any(r => r.IsWsl);
+
     private void UpdateActions()
     {
         bool hasApplication = !_busy && SelectedApplication != null;
-        bool hasRule = !_busy && SelectedRule != null;
+        // OpenSnitch rules have no Windows rule definition to edit or delete here.
+        bool hasRule = !_busy && SelectedRule is { IsWsl: false };
 
         _replaceOutboundAllow.Enabled = hasApplication;
         _replaceInboundBlock.Enabled = hasApplication;
@@ -719,7 +722,7 @@ public sealed class ApplicationsControl : UserControl
         _bothAction.Enabled = hasApplication;
         _editSelectedRule.Enabled = hasRule;
         _deleteSelectedRule.Enabled = hasRule;
-        _deleteAllApplicationRules.Enabled = hasApplication;
+        _deleteAllApplicationRules.Enabled = hasApplication && !IsWsl(SelectedApplication!);
         _createDestinationRule.Enabled = hasApplication && SelectedAttempt?.CanCreateServiceHostDestinationRule == true;
         _searchOnline.Enabled = hasApplication;
         _virusTotal.Enabled =
@@ -837,6 +840,27 @@ public sealed class ApplicationsControl : UserControl
 
         if (entry == null || _busy)
         {
+            return;
+        }
+
+        // Linux programs seen through OpenSnitch are filtered there. A Windows .exe stored on the WSL file
+        // system also has a \\wsl.localhost path but stays a Windows Firewall application.
+        if (IsWsl(entry))
+        {
+            string? message = null;
+            if (!directions.HasFlag(Directions.Outgoing))
+            {
+                message = "OpenSnitch filters outbound connections only. Choose outbound or both directions.";
+            }
+            else if (_viewModel?.WslBridges?.ForPath(entry.AppPath) is not { } bridge
+                || !bridge.SetProgramAction(bridge.ToLinuxPath(entry.AppPath)!, action == "Allow"))
+            {
+                message = "WSL filtering is not running, so the OpenSnitch rule was not changed. Turn on \"Filter WSL programs (OpenSnitch)\" in Settings.";
+            }
+            if (message != null)
+            {
+                Messenger.MessageBox(message, "Applications", MessageBoxButtons.OK, MessageBoxIcon.Information, pIsDarkMode: Theme.Colors.Surface.R < 128);
+            }
             return;
         }
 

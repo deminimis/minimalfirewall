@@ -40,6 +40,7 @@ namespace MinimalFirewall
             tempAllowContextMenu = new ContextMenuStrip(components);
             toolTip1 = new ToolTip(components);
             Font = SystemFonts.MessageBoxFont;
+            originLabel = new Label { Name = "originLabel", AutoSize = true, Dock = DockStyle.Fill, UseMnemonic = false, ForeColor = Color.White, Padding = new Padding(8, 4, 8, 4), Margin = new Padding(0, 0, 0, 10) };
             infoLabel = new DarkModeForms.ThemedLabel { Name = "infoLabel", AutoSize = true, Dock = DockStyle.Fill, Text = "Blocked a connection for:", Margin = new Padding(0, 0, 0, 4) };
             appNameLabel = new DarkModeForms.ThemedLabel { Name = "appNameLabel", AutoSize = true, Dock = DockStyle.Fill, UseMnemonic = false, Margin = Padding.Empty };
             subtitleLabel = new DarkModeForms.ThemedLabel { Name = "subtitleLabel", AutoSize = true, Dock = DockStyle.Fill, UseMnemonic = false, Margin = new Padding(0, 2, 0, 0), Visible = false };
@@ -98,6 +99,7 @@ namespace MinimalFirewall
 
             Control[] rows =
             [
+                originLabel,
                 infoLabel,
                 appNameLabel,
                 subtitleLabel,
@@ -142,5 +144,6 @@ namespace MinimalFirewall
 
         private ToolTip toolTip1;
         private DarkModeForms.ThemedLabel trayHintLabel;
+        private Label originLabel;
     }
 }

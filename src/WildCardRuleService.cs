@@ -287,6 +287,8 @@ namespace MinimalFirewall
             }
 
             string? folder = Path.GetDirectoryName(exePath);
+            // Not a real folder: the rule must cover the whole distro and match on the program name.
+            if (Path.GetFileName(folder) == WslOpenSnitchBridge.UnknownFolder) folder = Path.GetDirectoryName(folder);
 
             for (int level = 0;
                  level < 3 && folder != null && VersionFolder.IsMatch(Path.GetFileName(folder));
@@ -364,7 +366,14 @@ namespace MinimalFirewall
 
         internal bool ShouldIgnoreNotification(string path) => Match(path, ignoreOnly: true) != null;
 
-        private WildcardRule? Match(string path, bool ignoreOnly)
+        // For connections answered one by one (WSL): the rule must apply outbound and cover this exact connection,
+        // because there is no Windows rule to enforce its protocol, port and address limits.
+        public WildcardRule? MatchOutbound(PendingConnectionViewModel pending) =>
+            Match(pending.AppPath, ignoreOnly: false, rule =>
+                !rule.Action.Contains("Inbound", StringComparison.OrdinalIgnoreCase) &&
+                FirewallDataService.WildcardCoversConnection(rule, pending));
+
+        private WildcardRule? Match(string path, bool ignoreOnly, Func<WildcardRule, bool>? accepts = null)
         {
             if (string.IsNullOrEmpty(path))
             {
@@ -383,6 +392,11 @@ namespace MinimalFirewall
                 {
                     if (rule.IsIgnore != ignoreOnly ||
                         (ignoreOnly && (rule.IgnoreUntil == null || rule.IgnoreUntil <= now)))
+                    {
+                        continue;
+                    }
+
+                    if (accepts != null && !accepts(rule))
                     {
                         continue;
                     }

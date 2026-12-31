@@ -17,6 +17,7 @@ namespace MinimalFirewall
             public HashSet<string> DesignedFillColumns { get; } = [];
             public ContextMenuStrip? ColumnMenu { get; set; }
             public bool Restoring { get; set; }
+            public bool DesignCaptured { get; set; }
         }
 
         public static void RestoreColumnSettings(
@@ -30,8 +31,10 @@ namespace MinimalFirewall
 
             GridState gridState = GridStates.GetOrCreateValue(grid);
 
-            if (gridState.DesignedFillColumns.Count == 0)
+            // Captured once: a later scan would record the runtime fill column as designed.
+            if (!gridState.DesignCaptured)
             {
+                gridState.DesignCaptured = true;
                 foreach (DataGridViewColumn column in grid.Columns)
                 {
                     if (column.AutoSizeMode ==
