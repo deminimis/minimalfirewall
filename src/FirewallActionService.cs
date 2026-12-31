@@ -278,6 +278,10 @@ namespace MinimalFirewall
                         $"{appPath}: {directionText} replaced with {action}.");
                 }
 
+        // System is the Windows kernel, not a file. Only Block is accepted: Allow would open every kernel service.
+        internal static bool BlocksSystem(string appPath, string action) =>
+            PathResolver.IsSystemApplication(appPath) && action.StartsWith("Block", StringComparison.OrdinalIgnoreCase);
+
         public void ApplyApplicationRuleChange(List<string> appPaths, string action, string? wildcardSourcePath = null, string? autoAllowedPublisher = null, string remoteAddresses = "*")
         {
             if (appPaths == null || appPaths.Count == 0)
@@ -286,6 +290,11 @@ namespace MinimalFirewall
             }
 
             var normalizedAppPaths = appPaths.Select(ValidateExecutablePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (normalizedAppPaths.Any(path => PathResolver.IsSystemApplication(path) && !BlocksSystem(path, action)))
+            {
+                throw new ArgumentException("Only Block rules can be created for System.");
+            }
+
             var replacements = new List<FirewallRuleService.FirewallRuleSnapshot>();
             string description = !string.IsNullOrEmpty(wildcardSourcePath)
                 ? $"{MFWConstants.WildcardDescriptionPrefix}{wildcardSourcePath}]"
