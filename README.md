@@ -76,6 +76,7 @@ Minimal Firewall offers a secure and integrated approach by managing the native 
 |**Firewall Change Auditing**|✅|❌|❌|❌|
 |**Open Source**|✅|✅|✅|✅|
 |**Avoids low-level filters**|✅|✅|❌|❌|
+|**Doesn't require Microsoft .NET**|❌|✅|✅|✅|
 
 
 
