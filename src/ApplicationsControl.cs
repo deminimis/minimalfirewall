@@ -1252,7 +1252,7 @@ public sealed class ApplicationsControl : UserControl
             return;
         }
 
-        using var dialog = new CreateAdvancedRuleForm(_actionsService, attempt, _settings);
+        using var dialog = new CreateAdvancedRuleForm(_actionsService, attempt, _settings, serviceHostDestination: true);
         if (dialog.ShowDialog(FindForm()) != DialogResult.OK || dialog.RuleVm is not { } rule)
         {
             return;

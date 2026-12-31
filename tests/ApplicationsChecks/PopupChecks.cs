@@ -175,7 +175,7 @@ internal static class PopupChecks
             RemotePort = "443",
             FilterOrigin = "Default Outbound"
         };
-        using var editor = new CreateAdvancedRuleForm(null!, pending, new AppSettings());
+        using var editor = new CreateAdvancedRuleForm(null!, pending, new AppSettings(), serviceHostDestination: true);
         editor.Show();
         ValidateLayout(editor);
 
