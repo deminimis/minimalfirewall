@@ -67,7 +67,7 @@ Minimal Firewall offers a secure and integrated approach by managing the native 
 
 |Feature|Minimal Firewall|TinyWall|SimpleWall|Fort Firewall|
 |---|---|---|---|---|
-|**Size**|~2MB|~2MB|~1MB|~6MB|
+|**Size**|~2MB|~2MB|~1MB|~9MB|
 |**Portability**|✅|❌|✅|✅|
 |**Requires Core Isolation Off?**|No|No|No|Yes|
 |**Connection Alerts**|✅|❌|✅|✅|
